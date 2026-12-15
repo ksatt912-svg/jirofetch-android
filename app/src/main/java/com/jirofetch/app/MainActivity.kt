@@ -133,6 +133,7 @@ class MainActivity : ComponentActivity() {
                                     viewModel.setStripSoundTags(enabled)
                                     viewModel.setSmartMerge(enabled)
                                 },
+                                onProbeHd = viewModel::probeHdQualities,
                                 onStartDownload = viewModel::startSelectedDownload,
                                 onOpenQueue = { viewModel.selectTab(AppTab.QUEUE) },
                                 onOpenSrtLab = { viewModel.selectTab(AppTab.SRT_LAB) }

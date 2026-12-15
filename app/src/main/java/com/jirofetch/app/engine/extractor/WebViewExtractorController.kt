@@ -14,6 +14,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.google.gson.Gson
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -91,6 +93,11 @@ class WebViewExtractorController(context: Context) {
         lastUserAgent = settings.userAgentString.orEmpty()
 
         addJavascriptInterface(Bridge(), "JiroFetchBridge")
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            runCatching {
+                WebViewCompat.addDocumentStartJavaScript(this, DOCUMENT_START_SCRIPT_JS, setOf("*"))
+            }
+        }
 
         webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -267,6 +274,23 @@ class WebViewExtractorController(context: Context) {
     }
 
     /**
+     * Requests HD (1080p/720p MP4) inside the live player and buffers briefly muted so
+     * adaptive `video/mp4` + `audio/mp4` CDN requests are captured cleanly.
+     */
+    suspend fun forceHdQualityProbe(timeoutMs: Long = 5000L): Boolean {
+        val hadHdBefore = _snapshot.value.mediaTracks.any { (it.height ?: 0) >= 720 && it.mimeType.equals("video/mp4", true) }
+        mainHandler.post { triggerMutedPlaybackForCapture(3800L, seekToRefresh = true) }
+        val found = withTimeoutOrNull(timeoutMs) {
+            liveMediaEvents
+                .filter { (it.height ?: 0) >= 720 && it.mimeType.equals("video/mp4", true) }
+                .first()
+            true
+        } ?: false
+        mainHandler.post { inspectDomAndPlayer() }
+        return found || hadHdBefore || _snapshot.value.mediaTracks.any { (it.height ?: 0) >= 720 && it.mimeType.equals("video/mp4", true) }
+    }
+
+    /**
      * Fetches the subtitle payload directly through the active WebView browser session:
      * 1) Returns immediately if the live player already loaded this language.
      * 2) Switches YouTube's live player to the selected language track and captures its response.
@@ -435,55 +459,7 @@ class WebViewExtractorController(context: Context) {
     }
 
     private fun installCaptionObserverJs() {
-        val js = """
-            (function() {
-                if (window.__jfObsInstalled) return;
-                window.__jfObsInstalled = true;
-                function isCapUrl(u) {
-                    if (!u || typeof u !== 'string') return false;
-                    var l = u.toLowerCase();
-                    return l.indexOf('timedtext') !== -1 || l.indexOf('.vtt') !== -1 || l.indexOf('.srt') !== -1;
-                }
-                var origOpen = XMLHttpRequest.prototype.open;
-                var origSend = XMLHttpRequest.prototype.send;
-                XMLHttpRequest.prototype.open = function(method, url) {
-                    this.__jfUrl = (typeof url === 'string') ? url : String(url || '');
-                    return origOpen.apply(this, arguments);
-                };
-                XMLHttpRequest.prototype.send = function() {
-                    if (isCapUrl(this.__jfUrl)) {
-                        this.addEventListener('load', function() {
-                            try {
-                                if (this.responseText && this.responseText.length > 0) {
-                                    window.JiroFetchBridge.onCaptionBodyCaptured(this.__jfUrl, this.responseText);
-                                }
-                            } catch(e) {}
-                        });
-                    }
-                    return origSend.apply(this, arguments);
-                };
-                if (window.fetch) {
-                    var origFetch = window.fetch;
-                    window.fetch = function(input, init) {
-                        var u = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
-                        var p = origFetch.apply(this, arguments);
-                        if (isCapUrl(u)) {
-                            p.then(function(resp) {
-                                try {
-                                    resp.clone().text().then(function(txt) {
-                                        if (txt && txt.length > 0) {
-                                            window.JiroFetchBridge.onCaptionBodyCaptured(u, txt);
-                                        }
-                                    }).catch(function(){});
-                                } catch(e) {}
-                            }).catch(function(){});
-                        }
-                        return p;
-                    };
-                }
-            })();
-        """.trimIndent()
-        runCatching { webView.evaluateJavascript(js, null) }
+        runCatching { webView.evaluateJavascript(DOCUMENT_START_SCRIPT_JS, null) }
     }
 
     private fun scheduleDomInspection(delayMs: Long) {
@@ -491,29 +467,45 @@ class WebViewExtractorController(context: Context) {
     }
 
     private fun scheduleMutedBufferProbe(delayMs: Long) {
-        mainHandler.postDelayed({ triggerMutedPlaybackForCapture(2800L) }, delayMs)
+        mainHandler.postDelayed({ triggerMutedPlaybackForCapture(3200L, seekToRefresh = false) }, delayMs)
     }
 
-    private fun triggerMutedPlaybackForCapture(durationMs: Long) {
+    private fun triggerMutedPlaybackForCapture(durationMs: Long, seekToRefresh: Boolean = false) {
         installCaptionObserverJs()
+        val seekJs = if (seekToRefresh) "true" else "false"
         val playJs = """
-            (function() {
+            (function(doSeek) {
                 var mp = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
                 if (mp) {
                     try {
+                        var levels = (typeof mp.getAvailableQualityLevels === 'function') ? (mp.getAvailableQualityLevels() || []) : [];
+                        var targetQ = 'hd1080';
+                        if (levels.indexOf('hd1080') === -1 && levels.indexOf('hd720') !== -1) {
+                            targetQ = 'hd720';
+                        } else if (levels.length > 0 && levels.indexOf('hd1080') === -1 && levels.indexOf('hd720') === -1) {
+                            targetQ = levels[0];
+                        }
                         if (typeof mp.setPlaybackQualityRange === 'function') {
-                            mp.setPlaybackQualityRange('hd720', 'hd1080');
+                            mp.setPlaybackQualityRange(targetQ, 'hd1080');
+                        }
+                        if (typeof mp.setPlaybackQuality === 'function') {
+                            mp.setPlaybackQuality(targetQ);
                         }
                     } catch(e) {}
                 }
                 var v = document.querySelector('video');
-                if (v && v.paused) {
+                if (v) {
                     v.setAttribute('data-jf-probe', '1');
                     v.muted = true;
-                    var p = v.play();
-                    if (p && typeof p.catch === 'function') p.catch(function(){});
+                    if (v.paused) {
+                        var p = v.play();
+                        if (p && typeof p.catch === 'function') p.catch(function(){});
+                    }
+                    if (doSeek && isFinite(v.duration) && v.duration > 3) {
+                        try { v.currentTime = Math.min(v.duration - 1, v.currentTime + 1.5); } catch(e) {}
+                    }
                 }
-            })();
+            })($seekJs);
         """.trimIndent()
         runCatching { webView.evaluateJavascript(playJs, null) }
         mainHandler.postDelayed({
@@ -711,6 +703,89 @@ class WebViewExtractorController(context: Context) {
     }
 
     companion object {
+        private val DOCUMENT_START_SCRIPT_JS = """
+            (function() {
+                if (window.__jfDocInit) return;
+                window.__jfDocInit = true;
+
+                // 1) Encourage HTML5 video players to serve editing-ready H.264 MP4 + AAC M4A instead of WebM/VP9/AV1
+                try {
+                    if (window.MediaSource && window.MediaSource.isTypeSupported) {
+                        var origIsSupported = window.MediaSource.isTypeSupported.bind(window.MediaSource);
+                        window.MediaSource.isTypeSupported = function(mime) {
+                            if (typeof mime === 'string') {
+                                var m = mime.toLowerCase();
+                                if (m.indexOf('webm') !== -1 || m.indexOf('vp8') !== -1 ||
+                                    m.indexOf('vp9') !== -1 || m.indexOf('vp09') !== -1 ||
+                                    m.indexOf('opus') !== -1 || m.indexOf('av01') !== -1) {
+                                    return false;
+                                }
+                            }
+                            return origIsSupported(mime);
+                        };
+                    }
+                } catch(e) {}
+
+                // 2) Set YouTube player default preference to 1080p/720p instead of 360p mobile saver
+                try {
+                    if (window.location && window.location.hostname && window.location.hostname.indexOf('youtube.com') !== -1) {
+                        var now = Date.now();
+                        localStorage.setItem('yt-player-quality', JSON.stringify({
+                            data: JSON.stringify({ quality: 1080, previousQuality: 720 }),
+                            expiration: now + 2592000000,
+                            creation: now
+                        }));
+                    }
+                } catch(e) {}
+
+                // 3) Observe live XHR/Fetch subtitle responses from player session
+                try {
+                    function isCapUrl(u) {
+                        if (!u || typeof u !== 'string') return false;
+                        var l = u.toLowerCase();
+                        return l.indexOf('timedtext') !== -1 || l.indexOf('.vtt') !== -1 || l.indexOf('.srt') !== -1;
+                    }
+                    var origOpen = XMLHttpRequest.prototype.open;
+                    var origSend = XMLHttpRequest.prototype.send;
+                    XMLHttpRequest.prototype.open = function(method, url) {
+                        this.__jfUrl = (typeof url === 'string') ? url : String(url || '');
+                        return origOpen.apply(this, arguments);
+                    };
+                    XMLHttpRequest.prototype.send = function() {
+                        if (isCapUrl(this.__jfUrl)) {
+                            this.addEventListener('load', function() {
+                                try {
+                                    if (this.responseText && this.responseText.length > 0 && window.JiroFetchBridge) {
+                                        window.JiroFetchBridge.onCaptionBodyCaptured(this.__jfUrl, this.responseText);
+                                    }
+                                } catch(e) {}
+                            });
+                        }
+                        return origSend.apply(this, arguments);
+                    };
+                    if (window.fetch) {
+                        var origFetch = window.fetch;
+                        window.fetch = function(input, init) {
+                            var u = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                            var p = origFetch.apply(this, arguments);
+                            if (isCapUrl(u)) {
+                                p.then(function(resp) {
+                                    try {
+                                        resp.clone().text().then(function(txt) {
+                                            if (txt && txt.length > 0 && window.JiroFetchBridge) {
+                                                window.JiroFetchBridge.onCaptionBodyCaptured(u, txt);
+                                            }
+                                        }).catch(function(){});
+                                    } catch(e) {}
+                                }).catch(function(){});
+                            }
+                            return p;
+                        };
+                    }
+                } catch(e) {}
+            })();
+        """.trimIndent()
+
         fun normalizeInputUrl(raw: String): String {
             val trimmed = raw.trim()
             if (trimmed.isBlank()) return ""

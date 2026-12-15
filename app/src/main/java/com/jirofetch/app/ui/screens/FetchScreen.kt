@@ -84,6 +84,7 @@ fun FetchScreen(
     onSelectVideoOption: (String) -> Unit,
     onSelectCaption: (String) -> Unit,
     onToggleCleanMerge: (Boolean) -> Unit,
+    onProbeHd: () -> Unit,
     onStartDownload: () -> Unit,
     onOpenQueue: () -> Unit,
     onOpenSrtLab: () -> Unit
@@ -133,6 +134,9 @@ fun FetchScreen(
                             )
                         }
                         Spacer(Modifier.weight(1f))
+                        TextButton(onClick = onProbeHd) {
+                            Text("HD", color = FetchColors.Amber, fontWeight = FontWeight.Bold)
+                        }
                         TextButton(onClick = { extractor.togglePlaybackInWebView() }) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                             Text("Play")
@@ -358,17 +362,25 @@ fun FetchScreen(
                                     val highestIsLow = mp4Options.all { it.resolutionScore < 7200 }
                                     if (highestIsLow && !hasDirectMp4Url) {
                                         TextButton(
-                                            onClick = {
-                                                onToggleWebView()
-                                                extractor.togglePlaybackInWebView()
-                                            },
+                                            onClick = onProbeHd,
+                                            enabled = !ui.isProbingHd,
                                             contentPadding = PaddingValues(0.dp)
                                         ) {
-                                            Text(
-                                                "720p/1080p လိုရင် Browser ထဲ Play ခဏနှိပ်ကြည့်ပါ",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = FetchColors.Amber
-                                            )
+                                            if (ui.isProbingHd) {
+                                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = FetchColors.Amber)
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(
+                                                    "720p/1080p MP4 ရှာနေပါတယ်…",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = FetchColors.Amber
+                                                )
+                                            } else {
+                                                Text(
+                                                    "720p/1080p MP4 ရှာမယ် (Tap here)",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = FetchColors.Amber
+                                                )
+                                            }
                                         }
                                     }
                                 }

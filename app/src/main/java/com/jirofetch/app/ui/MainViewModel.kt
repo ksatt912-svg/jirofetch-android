@@ -52,6 +52,7 @@ data class MainUiState(
     val workers: Int = 6,
     val chunkSizeMb: Int = 2,
     val isFetchingCaption: Boolean = false,
+    val isProbingHd: Boolean = false,
     val srtTitle: String = "subtitle_clean",
     val srtRawInput: String = "",
     val stripSoundTags: Boolean = true,
@@ -137,6 +138,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearBanner() {
         _ui.update { it.copy(bannerMessage = null) }
+    }
+
+    fun probeHdQualities() {
+        if (_ui.value.isProbingHd) return
+        _ui.update { it.copy(isProbingHd = true, bannerMessage = null) }
+        viewModelScope.launch {
+            val found = extractor.forceHdQualityProbe(5500L)
+            _ui.update {
+                it.copy(
+                    isProbingHd = false,
+                    bannerMessage = if (found) "720p/1080p MP4 တွေ့ပါပြီ" else "Player ထဲ 720p/1080p ရွေးပြီး Play ခဏနှိပ်ကြည့်ပါ"
+                )
+            }
+        }
     }
 
     fun showMessage(msg: String) {
