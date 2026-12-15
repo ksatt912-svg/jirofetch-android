@@ -72,7 +72,10 @@ class PlayerResponseParserTest {
         assertNotNull(vTrack)
         assertEquals(TrackKind.VIDEO_ONLY, vTrack!!.kind)
         assertEquals(136, vTrack.itag)
-        assertEquals("https://rr2---sn.googlevideo.com/videoplayback?itag=136", vTrack.cleanUrl)
+        assertEquals(
+            "https://rr2---sn.googlevideo.com/videoplayback?itag=136&mime=video%2Fmp4&clen=99999",
+            vTrack.cleanUrl
+        )
         assertEquals(99999L, vTrack.contentLength)
         assertFalse(vTrack.cleanUrl.contains("range="))
 
