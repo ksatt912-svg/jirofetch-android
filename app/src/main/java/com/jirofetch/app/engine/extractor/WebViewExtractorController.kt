@@ -292,7 +292,7 @@ class WebViewExtractorController(context: Context) {
         @JavascriptInterface
         fun onDomInspected(payloadJson: String, pageUrl: String) {
             val headers = buildHeaders(pageUrl, emptyMap())
-            val parsed = PlayerResponseParser.parseBridgePayload(payloadJson, headers)
+            val parsed = PlayerResponseParser.parseBridgePayload(payloadJson, headers, pageUrl)
             _snapshot.update { cur ->
                 cur.copy(
                     title = parsed.title.ifBlank { cur.title },

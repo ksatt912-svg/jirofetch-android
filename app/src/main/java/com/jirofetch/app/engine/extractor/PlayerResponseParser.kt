@@ -192,18 +192,33 @@ object PlayerResponseParser {
         )
     }
 
+    fun resolveUrl(pageUrl: String?, rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return ""
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        val base = pageUrl?.takeIf { it.startsWith("http", ignoreCase = true) } ?: "https://www.youtube.com/"
+        return runCatching { URI(base).resolve(trimmed).toString() }.getOrElse {
+            if (trimmed.startsWith("//")) "https:$trimmed"
+            else if (trimmed.startsWith("/")) "https://www.youtube.com$trimmed"
+            else trimmed
+        }
+    }
+
     /**
      * Parses the JSON bundle returned by our injected WebView inspection script.
      */
     fun parseBridgePayload(
         jsonPayload: String,
-        headers: Map<String, String> = emptyMap()
+        headers: Map<String, String> = emptyMap(),
+        pageUrl: String = ""
     ): PageInspectionResult {
         val root = runCatching { JsonParser.parseString(jsonPayload).asJsonObject }.getOrNull()
             ?: return PageInspectionResult()
 
         val pageTitle = root.get("title")?.asString.orEmpty().trim()
-        val thumb = root.get("thumbnail")?.asString?.takeIf { it.isNotBlank() }
+        val thumb = root.get("thumbnail")?.asString?.takeIf { it.isNotBlank() }?.let { resolveUrl(pageUrl, it) }
         val media = mutableListOf<ExtractedMediaTrack>()
         val captions = mutableListOf<ExtractedCaptionTrack>()
 
@@ -213,7 +228,7 @@ object PlayerResponseParser {
         if (!playerJsonStr.isNullOrBlank()) {
             val pr = runCatching { JsonParser.parseString(playerJsonStr).asJsonObject }.getOrNull()
             if (pr != null) {
-                val parsed = parsePlayerResponseObject(pr, headers)
+                val parsed = parsePlayerResponseObject(pr, headers, pageUrl)
                 if (parsed.title.isNotBlank()) resolvedTitle = parsed.title
                 if (!parsed.thumbnailUrl.isNullOrBlank()) resolvedThumb = parsed.thumbnailUrl
                 media += parsed.mediaTracks
@@ -222,24 +237,30 @@ object PlayerResponseParser {
         }
 
         root.getAsJsonArray("domVideoUrls")?.forEach { el ->
-            val u = el.asString.orEmpty().trim()
+            val rawU = el.asString.orEmpty().trim()
+            val u = resolveUrl(pageUrl, rawU)
             if (u.startsWith("http", ignoreCase = true)) {
-                media += ExtractedMediaTrack(
-                    id = "dom_${u.hashCode()}",
-                    url = u,
-                    cleanUrl = u,
-                    kind = TrackKind.MUXED_VIDEO,
-                    qualityLabel = "Page <video>",
-                    mimeType = "video/mp4",
-                    headers = headers,
-                    source = TrackSource.DOM_ELEMENT
-                )
+                val inferred = inferMediaTrackFromUrl(u, headers)
+                if (inferred != null) {
+                    media += inferred
+                } else {
+                    media += ExtractedMediaTrack(
+                        id = "dom_${u.hashCode()}",
+                        url = u,
+                        cleanUrl = u,
+                        kind = TrackKind.MUXED_VIDEO,
+                        qualityLabel = "Page <video>",
+                        mimeType = "video/mp4",
+                        headers = headers,
+                        source = TrackSource.DOM_ELEMENT
+                    )
+                }
             }
         }
 
         root.getAsJsonArray("domCaptionTracks")?.forEach { el ->
             val obj = el.asJsonObject
-            val src = obj.get("src")?.asString.orEmpty().trim()
+            val src = resolveUrl(pageUrl, obj.get("src")?.asString.orEmpty())
             if (src.startsWith("http", ignoreCase = true)) {
                 val lang = obj.get("srclang")?.asString.orEmpty().ifBlank { "und" }
                 val lbl = obj.get("label")?.asString.orEmpty().ifBlank { lang.uppercase() }
@@ -264,21 +285,22 @@ object PlayerResponseParser {
 
     fun parsePlayerResponseObject(
         pr: JsonObject,
-        headers: Map<String, String> = emptyMap()
+        headers: Map<String, String> = emptyMap(),
+        pageUrl: String = ""
     ): PageInspectionResult {
         val details = pr.getAsJsonObject("videoDetails")
         val title = details?.get("title")?.asString.orEmpty().trim()
         val thumbs = details?.getAsJsonObject("thumbnail")?.getAsJsonArray("thumbnails")
-        val thumb = thumbs?.lastOrNull()?.asJsonObject?.get("url")?.asString
+        val thumb = thumbs?.lastOrNull()?.asJsonObject?.get("url")?.asString?.let { resolveUrl(pageUrl, it) }
 
         val media = mutableListOf<ExtractedMediaTrack>()
         val streamingData = pr.getAsJsonObject("streamingData")
         if (streamingData != null) {
             streamingData.getAsJsonArray("formats")?.forEach { el ->
-                parseFormatNode(el.asJsonObject, isMuxed = true, headers)?.let { media += it }
+                parseFormatNode(el.asJsonObject, isMuxed = true, headers, pageUrl)?.let { media += it }
             }
             streamingData.getAsJsonArray("adaptiveFormats")?.forEach { el ->
-                parseFormatNode(el.asJsonObject, isMuxed = false, headers)?.let { media += it }
+                parseFormatNode(el.asJsonObject, isMuxed = false, headers, pageUrl)?.let { media += it }
             }
         }
 
@@ -288,7 +310,8 @@ object PlayerResponseParser {
             ?.getAsJsonArray("captionTracks")
         capTracks?.forEach { el ->
             val obj = el.asJsonObject
-            val baseUrl = obj.get("baseUrl")?.asString.orEmpty().trim()
+            val rawBaseUrl = obj.get("baseUrl")?.asString.orEmpty().trim()
+            val baseUrl = resolveUrl(pageUrl, rawBaseUrl)
             if (baseUrl.isBlank()) return@forEach
             val lang = obj.get("languageCode")?.asString.orEmpty().ifBlank { "und" }
             val kind = obj.get("kind")?.asString.orEmpty()
@@ -318,9 +341,10 @@ object PlayerResponseParser {
     private fun parseFormatNode(
         obj: JsonObject,
         isMuxed: Boolean,
-        headers: Map<String, String>
+        headers: Map<String, String>,
+        pageUrl: String = ""
     ): ExtractedMediaTrack? {
-        val rawUrl = obj.get("url")?.asString?.trim() ?: return null
+        val rawUrl = resolveUrl(pageUrl, obj.get("url")?.asString?.trim().orEmpty())
         if (!rawUrl.startsWith("http", ignoreCase = true)) return null
         val mimeFull = obj.get("mimeType")?.asString.orEmpty()
         val mimeBase = mimeFull.substringBefore(';').trim().ifBlank { "video/mp4" }

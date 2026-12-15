@@ -2,6 +2,7 @@ package com.jirofetch.app.engine.srt
 
 import com.jirofetch.app.engine.downloader.HttpClientFactory
 import com.jirofetch.app.engine.extractor.ExtractedCaptionTrack
+import com.jirofetch.app.engine.extractor.PlayerResponseParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -9,8 +10,12 @@ import okhttp3.Request
 
 object CaptionFetcher {
 
+    fun normalizeTrackUrl(baseUrl: String): String =
+        PlayerResponseParser.resolveUrl("https://www.youtube.com/", baseUrl)
+
     fun withFormatParam(baseUrl: String, fmt: String): String {
-        val stripped = baseUrl.replace(Regex("""(?<=[?&])fmt=[^&]*&?"""), "")
+        val absolute = normalizeTrackUrl(baseUrl)
+        val stripped = absolute.replace(Regex("""(?<=[?&])fmt=[^&]*&?"""), "")
             .replace("?&", "?")
             .trimEnd('?', '&')
         val sep = if ('?' in stripped) '&' else '?'
@@ -22,15 +27,16 @@ object CaptionFetcher {
         options: SrtCleanOptions = SrtCleanOptions(),
         client: OkHttpClient = HttpClientFactory.shared
     ): SrtConversionResult = withContext(Dispatchers.IO) {
-        val candidates = if (track.baseUrl.contains("timedtext", ignoreCase = true)) {
+        val resolvedBase = normalizeTrackUrl(track.baseUrl)
+        val candidates = if (resolvedBase.contains("timedtext", ignoreCase = true)) {
             listOf(
-                withFormatParam(track.baseUrl, "json3"),
-                withFormatParam(track.baseUrl, "vtt"),
-                withFormatParam(track.baseUrl, "srv3"),
-                track.baseUrl
+                withFormatParam(resolvedBase, "json3"),
+                withFormatParam(resolvedBase, "vtt"),
+                withFormatParam(resolvedBase, "srv3"),
+                resolvedBase
             ).distinct()
         } else {
-            listOf(track.baseUrl)
+            listOf(resolvedBase)
         }
 
         var lastError: String? = null

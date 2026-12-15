@@ -3,7 +3,6 @@ package com.jirofetch.app.ui.screens
 import android.content.ClipboardManager
 import android.content.Context
 import android.view.ViewGroup
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +49,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -216,15 +216,16 @@ fun FetchScreen(
             }
         }
 
-        // Expandable Real Android WebView Browser
+        // Always keep WebView attached so Chromium player runs JS cleanly even when collapsed
         item {
-            AnimatedVisibility(visible = ui.showWebView) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = FetchColors.Surface),
-                    border = BorderStroke(1.dp, FetchColors.Hairline),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = FetchColors.Surface),
+                border = if (ui.showWebView) BorderStroke(1.dp, FetchColors.Hairline) else null,
+                shape = RoundedCornerShape(16.dp),
+                modifier = if (ui.showWebView) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().height(1.dp).alpha(0f)
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (ui.showWebView) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -247,20 +248,20 @@ fun FetchScreen(
                                 Icon(Icons.Rounded.Refresh, contentDescription = "Scan streams")
                             }
                         }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(320.dp)
-                                .background(FetchColors.SurfaceInset)
-                        ) {
-                            AndroidView(
-                                factory = {
-                                    (extractor.webView.parent as? ViewGroup)?.removeView(extractor.webView)
-                                    extractor.webView
-                                },
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(if (ui.showWebView) 320.dp else 1.dp)
+                            .background(FetchColors.SurfaceInset)
+                    ) {
+                        AndroidView(
+                            factory = {
+                                (extractor.webView.parent as? ViewGroup)?.removeView(extractor.webView)
+                                extractor.webView
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
                     }
                 }
             }
