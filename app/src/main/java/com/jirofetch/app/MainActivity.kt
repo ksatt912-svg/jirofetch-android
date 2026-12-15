@@ -121,17 +121,21 @@ class MainActivity : ComponentActivity() {
                             AppTab.FETCH -> FetchScreen(
                                 ui = ui,
                                 snapshot = snapshot,
+                                activeTasks = tasks,
                                 extractor = viewModel.extractor,
                                 onUrlChange = viewModel::updateUrlInput,
                                 onExtract = { viewModel.extractFromUrl() },
-                                onDirectDownload = { viewModel.startDirectUrlDownload() },
                                 onToggleWebView = { viewModel.toggleWebView() },
-                                onWorkersChange = viewModel::setWorkers,
-                                onChunkSizeChange = viewModel::setChunkSizeMb,
-                                onCycleRangeMode = viewModel::cycleQueryRangeMode,
-                                onDownloadSingle = viewModel::startTrackDownload,
-                                onDownloadMuxPair = viewModel::startAdaptiveMuxDownload,
-                                onFetchCaption = viewModel::fetchCaptionToSrt
+                                onModeChange = viewModel::setDownloadMode,
+                                onSelectVideoOption = viewModel::selectVideoOption,
+                                onSelectCaption = viewModel::selectCaptionTrack,
+                                onToggleCleanMerge = { enabled ->
+                                    viewModel.setStripSoundTags(enabled)
+                                    viewModel.setSmartMerge(enabled)
+                                },
+                                onStartDownload = viewModel::startSelectedDownload,
+                                onOpenQueue = { viewModel.selectTab(AppTab.QUEUE) },
+                                onOpenSrtLab = { viewModel.selectTab(AppTab.SRT_LAB) }
                             )
 
                             AppTab.SRT_LAB -> SrtLabScreen(
@@ -151,7 +155,8 @@ class MainActivity : ComponentActivity() {
                                 library = library,
                                 onCancelTask = viewModel::cancelTask,
                                 onRemoveTask = viewModel::removeTask,
-                                onDeleteLibraryFile = viewModel::deleteLibraryFile
+                                onDeleteLibraryFile = viewModel::deleteLibraryFile,
+                                onShowMessage = viewModel::showMessage
                             )
                         }
                     }

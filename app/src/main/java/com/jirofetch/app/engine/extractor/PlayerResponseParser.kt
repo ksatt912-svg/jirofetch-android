@@ -51,6 +51,15 @@ data class PageInspectionResult(
     val captionTracks: List<ExtractedCaptionTrack> = emptyList()
 )
 
+data class EditableMp4Option(
+    val id: String,
+    val qualityLabel: String,
+    val detail: String,
+    val videoTrack: ExtractedMediaTrack,
+    val audioTrack: ExtractedMediaTrack?,
+    val resolutionScore: Int
+)
+
 /**
  * Pure JVM parser for player JSON payloads, HTML5 media metadata payloads,
  * and live intercepted CDN URLs (`googlevideo.com`, `.mp4`, `.m4a`, `timedtext`, `.vtt`).
@@ -438,5 +447,88 @@ object PlayerResponseParser {
         247 -> "720p WebM"
         248 -> "1080p WebM"
         else -> null
+    }
+
+    /**
+     * Filters extracted tracks down to clean, mobile-editor-friendly `.mp4` options
+     * (H.264/MP4 muxed streams or adaptive MP4 video paired with M4A audio for lossless MediaMuxer),
+     * omitting WebM/Opus tracks and hiding generic `Page <video>` duplicates when real streams exist.
+     */
+    fun buildEditableMp4Options(tracks: List<ExtractedMediaTrack>): List<EditableMp4Option> {
+        val mp4Videos = tracks.filter {
+            it.kind != TrackKind.AUDIO_ONLY && it.mimeType.equals("video/mp4", ignoreCase = true)
+        }
+        val nonDomExists = mp4Videos.any { it.source != TrackSource.DOM_ELEMENT }
+        val filteredVideos = if (nonDomExists) {
+            mp4Videos.filter { it.source != TrackSource.DOM_ELEMENT }
+        } else {
+            mp4Videos
+        }
+
+        val bestM4aAudio = tracks
+            .filter { it.kind == TrackKind.AUDIO_ONLY && it.mimeType.equals("audio/mp4", ignoreCase = true) }
+            .maxByOrNull { it.bitrate ?: it.contentLength ?: 0L }
+
+        val rawOptions = mutableListOf<EditableMp4Option>()
+        for (v in filteredVideos) {
+            if (v.kind == TrackKind.VIDEO_ONLY && bestM4aAudio == null) continue
+            val pairAudio = if (v.kind == TrackKind.VIDEO_ONLY) bestM4aAudio else null
+            val cleanRes = extractNormalizedQualityLabel(v)
+            val totalBytes = when {
+                v.contentLength != null && pairAudio?.contentLength != null -> v.contentLength + pairAudio.contentLength
+                else -> v.contentLength
+            }
+            val sizeLabel = if (totalBytes != null && totalBytes > 0L) {
+                val prefix = if (pairAudio != null) "~" else ""
+                "$prefix${String.format(java.util.Locale.US, "%.1f MB", totalBytes / (1024f * 1024f))}"
+            } else {
+                ".mp4"
+            }
+            val detail = if (pairAudio != null) "$sizeLabel · HD Mux" else sizeLabel
+            val score = resolutionRankScore(cleanRes, v.height, v.kind == TrackKind.MUXED_VIDEO)
+            rawOptions += EditableMp4Option(
+                id = if (pairAudio != null) "mux_${v.id}_${pairAudio.id}" else v.id,
+                qualityLabel = "$cleanRes (.mp4)",
+                detail = detail,
+                videoTrack = v,
+                audioTrack = pairAudio,
+                resolutionScore = score
+            )
+        }
+
+        val byQuality = linkedMapOf<String, EditableMp4Option>()
+        for (opt in rawOptions.sortedByDescending { it.resolutionScore }) {
+            val existing = byQuality[opt.qualityLabel]
+            if (existing == null || opt.resolutionScore > existing.resolutionScore) {
+                byQuality[opt.qualityLabel] = opt
+            }
+        }
+        return byQuality.values.toList()
+    }
+
+    private fun extractNormalizedQualityLabel(track: ExtractedMediaTrack): String {
+        val label = track.qualityLabel
+        val resMatch = Regex("""\b(2160p60|2160p|1440p60|1440p|1080p60|1080p|720p60|720p|480p|360p|240p)\b""", RegexOption.IGNORE_CASE).find(label)
+        if (resMatch != null) return resMatch.groupValues[1].lowercase()
+        val h = track.height
+        if (h != null && h > 0) return "${h}p"
+        return if (track.source == TrackSource.DOM_ELEMENT) "Web Video" else "MP4"
+    }
+
+    private fun resolutionRankScore(label: String, height: Int?, isMuxed: Boolean): Int {
+        val base = when {
+            label.contains("2160") -> 21600
+            label.contains("1440") -> 14400
+            label.contains("1080p60") -> 10860
+            label.contains("1080") -> 10800
+            label.contains("720p60") -> 7260
+            label.contains("720") -> 7200
+            label.contains("480") -> 4800
+            label.contains("360") -> 3600
+            label.contains("240") -> 2400
+            height != null && height > 0 -> height * 10
+            else -> 1000
+        }
+        return base + if (isMuxed) 1 else 0
     }
 }

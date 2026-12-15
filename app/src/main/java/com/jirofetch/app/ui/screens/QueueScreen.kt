@@ -50,7 +50,8 @@ fun QueueScreen(
     library: List<LibraryItem>,
     onCancelTask: (String) -> Unit,
     onRemoveTask: (String) -> Unit,
-    onDeleteLibraryFile: (File) -> Unit
+    onDeleteLibraryFile: (File) -> Unit,
+    onShowMessage: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
 
@@ -137,6 +138,7 @@ fun QueueScreen(
                         }
                         IconButton(onClick = {
                             runCatching { MediaStoreExportHelper.openFile(context, item.file, mime) }
+                                .onFailure { onShowMessage("No app found to open ${item.file.extension.uppercase()} (tap Share instead)") }
                         }) {
                             Icon(Icons.Rounded.OpenInNew, contentDescription = "Open")
                         }

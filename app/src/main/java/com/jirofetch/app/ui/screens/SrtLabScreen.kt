@@ -208,8 +208,13 @@ fun SrtLabScreen(
 
         if (ui.srtResult.cues.isNotEmpty()) {
             item {
+                val capNote = if (ui.srtResult.cues.size > 250) {
+                    "Previewing first 250 of ${ui.srtResult.cues.size} cues (Save exports all)"
+                } else {
+                    "Clean .SRT Preview (${ui.srtResult.cues.size} cues)"
+                }
                 Text(
-                    "Clean .SRT Preview (${ui.srtResult.cues.size} cues)",
+                    capNote,
                     style = MaterialTheme.typography.titleSmall,
                     color = FetchColors.ElectricBlue
                 )

@@ -125,5 +125,42 @@ class PlayerResponseParserTest {
         )
     }
 
+    @Test
+    fun `buildEditableMp4Options pairs adaptive HD mp4 with M4A and excludes WebM and duplicate Page video`() {
+        val tracks = listOf(
+            com.jirofetch.app.engine.extractor.ExtractedMediaTrack(
+                id = "dom1", url = "https://example.com/raw", cleanUrl = "https://example.com/raw",
+                kind = TrackKind.MUXED_VIDEO, qualityLabel = "Page <video>", mimeType = "video/mp4",
+                source = com.jirofetch.app.engine.extractor.TrackSource.DOM_ELEMENT
+            ),
+            com.jirofetch.app.engine.extractor.ExtractedMediaTrack(
+                id = "webm1", url = "https://rr1.googlevideo.com/v?itag=248", cleanUrl = "https://rr1.googlevideo.com/v?itag=248",
+                kind = TrackKind.VIDEO_ONLY, qualityLabel = "1080p", mimeType = "video/webm", height = 1080
+            ),
+            com.jirofetch.app.engine.extractor.ExtractedMediaTrack(
+                id = "mp4_360", url = "https://rr1.googlevideo.com/v?itag=18", cleanUrl = "https://rr1.googlevideo.com/v?itag=18",
+                kind = TrackKind.MUXED_VIDEO, qualityLabel = "360p", mimeType = "video/mp4", height = 360,
+                contentLength = 20_000_000L
+            ),
+            com.jirofetch.app.engine.extractor.ExtractedMediaTrack(
+                id = "mp4_1080", url = "https://rr1.googlevideo.com/v?itag=137", cleanUrl = "https://rr1.googlevideo.com/v?itag=137",
+                kind = TrackKind.VIDEO_ONLY, qualityLabel = "1080p", mimeType = "video/mp4", height = 1080,
+                contentLength = 80_000_000L
+            ),
+            com.jirofetch.app.engine.extractor.ExtractedMediaTrack(
+                id = "m4a_140", url = "https://rr1.googlevideo.com/a?itag=140", cleanUrl = "https://rr1.googlevideo.com/a?itag=140",
+                kind = TrackKind.AUDIO_ONLY, qualityLabel = "128kbps M4A", mimeType = "audio/mp4",
+                contentLength = 5_000_000L
+            )
+        )
+
+        val options = PlayerResponseParser.buildEditableMp4Options(tracks)
+        assertEquals(2, options.size)
+        assertEquals("1080p (.mp4)", options[0].qualityLabel)
+        assertNotNull(options[0].audioTrack)
+        assertEquals("360p (.mp4)", options[1].qualityLabel)
+        assertEquals(null, options[1].audioTrack)
+    }
+
     private fun assertFalse(condition: Boolean) = org.junit.Assert.assertFalse(condition)
 }

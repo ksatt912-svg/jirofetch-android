@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,10 +20,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
@@ -47,6 +49,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -58,42 +61,55 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
-import com.jirofetch.app.engine.extractor.ExtractedCaptionTrack
-import com.jirofetch.app.engine.extractor.ExtractedMediaTrack
 import com.jirofetch.app.engine.extractor.ExtractionSnapshot
-import com.jirofetch.app.engine.extractor.TrackKind
+import com.jirofetch.app.engine.extractor.PlayerResponseParser
 import com.jirofetch.app.engine.extractor.WebViewExtractorController
+import com.jirofetch.app.service.DownloadTaskUi
+import com.jirofetch.app.service.TaskState
+import com.jirofetch.app.ui.DownloadMode
 import com.jirofetch.app.ui.MainUiState
 import com.jirofetch.app.ui.theme.FetchColors
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FetchScreen(
     ui: MainUiState,
     snapshot: ExtractionSnapshot,
+    activeTasks: List<DownloadTaskUi>,
     extractor: WebViewExtractorController,
     onUrlChange: (String) -> Unit,
     onExtract: () -> Unit,
-    onDirectDownload: () -> Unit,
     onToggleWebView: () -> Unit,
-    onWorkersChange: (Int) -> Unit,
-    onChunkSizeChange: (Int) -> Unit,
-    onCycleRangeMode: () -> Unit,
-    onDownloadSingle: (ExtractedMediaTrack) -> Unit,
-    onDownloadMuxPair: (ExtractedMediaTrack, ExtractedMediaTrack) -> Unit,
-    onFetchCaption: (ExtractedCaptionTrack) -> Unit
+    onModeChange: (DownloadMode) -> Unit,
+    onSelectVideoOption: (String) -> Unit,
+    onSelectCaption: (String) -> Unit,
+    onToggleCleanMerge: (Boolean) -> Unit,
+    onStartDownload: () -> Unit,
+    onOpenQueue: () -> Unit,
+    onOpenSrtLab: () -> Unit
 ) {
     val context = LocalContext.current
+    val mp4Options = remember(snapshot.mediaTracks) {
+        PlayerResponseParser.buildEditableMp4Options(snapshot.mediaTracks)
+    }
+    val hasDirectMp4Url = ui.urlInput.substringBefore('?').endsWith(".mp4", ignoreCase = true)
+    val showChoiceCard = mp4Options.isNotEmpty() || snapshot.captionTracks.isNotEmpty() || hasDirectMp4Url
 
-    val muxedTracks = snapshot.mediaTracks.filter { it.kind == TrackKind.MUXED_VIDEO }
-    val videoOnlyTracks = snapshot.mediaTracks.filter { it.kind == TrackKind.VIDEO_ONLY }
-    val audioTracks = snapshot.mediaTracks.filter { it.kind == TrackKind.AUDIO_ONLY }
-    val bestAudio = audioTracks.firstOrNull { it.mimeType == "audio/mp4" } ?: audioTracks.firstOrNull()
+    val wantsVideo = ui.downloadMode == DownloadMode.VIDEO_ONLY || ui.downloadMode == DownloadMode.BOTH
+    val wantsSrt = ui.downloadMode == DownloadMode.SRT_ONLY || ui.downloadMode == DownloadMode.BOTH
+    val canDownloadVideo = !wantsVideo || mp4Options.isNotEmpty() || hasDirectMp4Url
+    val canDownloadSrt = !wantsSrt || snapshot.captionTracks.isNotEmpty()
+    val canStart = showChoiceCard && !ui.isFetchingCaption && (
+        (wantsVideo && (mp4Options.isNotEmpty() || hasDirectMp4Url)) ||
+            (wantsSrt && snapshot.captionTracks.isNotEmpty())
+        )
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Step 1: Link Input
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = FetchColors.Surface),
@@ -105,7 +121,7 @@ fun FetchScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        "Video Link / Page Extractor",
+                        "1. Video Link",
                         style = MaterialTheme.typography.titleMedium,
                         color = FetchColors.TextPrimary
                     )
@@ -114,14 +130,20 @@ fun FetchScreen(
                         onValueChange = onUrlChange,
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
-                        placeholder = { Text("https://youtu.be/... or direct .mp4 URL") },
+                        placeholder = { Text("Paste YouTube or video link here") },
                         trailingIcon = {
-                            IconButton(onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                                if (clip.isNotBlank()) onUrlChange(clip)
-                            }) {
-                                Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste link")
+                            if (ui.urlInput.isNotEmpty()) {
+                                IconButton(onClick = { onUrlChange("") }) {
+                                    Icon(Icons.Rounded.Clear, contentDescription = "Clear")
+                                }
+                            } else {
+                                IconButton(onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                                    if (clip.isNotBlank()) onUrlChange(clip)
+                                }) {
+                                    Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste link")
+                                }
                             }
                         }
                     )
@@ -136,12 +158,7 @@ fun FetchScreen(
                         ) {
                             Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Extract Page")
-                        }
-                        OutlinedButton(onClick = onDirectDownload) {
-                            Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Direct")
+                            Text("Extract Link")
                         }
                         OutlinedButton(onClick = onToggleWebView) {
                             Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -159,64 +176,7 @@ fun FetchScreen(
             }
         }
 
-        // Parallel chunked downloader settings strip
-        item {
-            Surface(
-                color = FetchColors.Surface,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, FetchColors.Hairline)
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "Parallel Engine",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = FetchColors.ElectricBlue
-                        )
-                        val modeLabel = when (ui.forceQueryRange) {
-                            null -> "Range: Auto"
-                            true -> "Range: &range= Force"
-                            false -> "Range: HTTP Header"
-                        }
-                        TextButton(onClick = onCycleRangeMode, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                            Text(modeLabel, style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Workers:", style = MaterialTheme.typography.labelMedium, color = FetchColors.TextSecondary)
-                        listOf(4, 6, 8).forEach { w ->
-                            FilterChip(
-                                selected = ui.workers == w,
-                                onClick = { onWorkersChange(w) },
-                                label = { Text("${w}x") }
-                            )
-                        }
-                        Spacer(Modifier.weight(1f))
-                        Text("Chunk:", style = MaterialTheme.typography.labelMedium, color = FetchColors.TextSecondary)
-                        listOf(1, 2, 4).forEach { mb ->
-                            FilterChip(
-                                selected = ui.chunkSizeMb == mb,
-                                onClick = { onChunkSizeChange(mb) },
-                                label = { Text("${mb}MB") }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Always keep WebView attached so Chromium player runs JS cleanly even when collapsed
+        // Hidden or expandable Real WebView Browser
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = FetchColors.Surface),
@@ -227,12 +187,17 @@ fun FetchScreen(
                 Column(modifier = Modifier.fillMaxWidth()) {
                     if (ui.showWebView) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            IconButton(onClick = {
+                                if (extractor.webView.canGoBack()) extractor.webView.goBack()
+                            }) {
+                                Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
+                            }
                             Text(
-                                "Live Browser",
+                                "Browser",
                                 style = MaterialTheme.typography.titleSmall,
                                 modifier = Modifier.weight(1f)
                             )
@@ -245,7 +210,7 @@ fun FetchScreen(
                                 Text("CC")
                             }
                             IconButton(onClick = { extractor.scanNow() }) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = "Scan streams")
+                                Icon(Icons.Rounded.Refresh, contentDescription = "Rescan")
                             }
                         }
                     }
@@ -267,132 +232,220 @@ fun FetchScreen(
             }
         }
 
-        // Video info summary card
+        // Error banner if WebView failed cleanly
+        if (!snapshot.errorMessage.isNullOrBlank()) {
+            item {
+                Surface(
+                    color = FetchColors.SurfaceInset,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, FetchColors.Red),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "Page error: ${snapshot.errorMessage}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FetchColors.Red,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+        }
+
+        // Video info summary
         if (snapshot.title.isNotBlank() || snapshot.thumbnailUrl != null) {
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = FetchColors.Surface),
-                    border = BorderStroke(1.dp, FetchColors.Hairline),
-                    shape = RoundedCornerShape(14.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (!snapshot.thumbnailUrl.isNullOrBlank()) {
-                            AsyncImage(
-                                model = snapshot.thumbnailUrl,
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.size(width = 104.dp, height = 60.dp).clip(RoundedCornerShape(10.dp))
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                snapshot.title.ifBlank { "Detected Media" },
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                "${snapshot.mediaTracks.size} stream(s) · ${snapshot.captionTracks.size} caption(s)",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = FetchColors.ElectricBlue
-                            )
-                        }
+                    if (!snapshot.thumbnailUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = snapshot.thumbnailUrl,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(width = 96.dp, height = 54.dp).clip(RoundedCornerShape(10.dp))
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            snapshot.title.ifBlank { "Ready" },
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "${mp4Options.size} .mp4 quality · ${snapshot.captionTracks.size} subtitle(s)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = FetchColors.ElectricBlue
+                        )
                     }
                 }
             }
         }
 
-        // Caption tracks -> 1-tap Clean .SRT extraction
-        if (snapshot.captionTracks.isNotEmpty()) {
+        // Step 2 & 3: Simple Guided Picker (Video / SRT / Both + Quality + Language)
+        if (showChoiceCard) {
             item {
-                Text(
-                    "Detected Captions -> Clean .SRT",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = FetchColors.Amber
-                )
-            }
-            items(snapshot.captionTracks, key = { it.id }) { cap ->
                 Card(
                     colors = CardDefaults.cardColors(containerColor = FetchColors.Surface),
                     border = BorderStroke(1.dp, FetchColors.Hairline),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(16.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Icon(Icons.Rounded.Subtitles, contentDescription = null, tint = FetchColors.Amber)
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(cap.label, style = MaterialTheme.typography.titleSmall)
+                        // What to download
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                "${cap.languageCode} · ${if (cap.isAutoGenerated) "Auto-generated" else "Official / Timed"}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = FetchColors.TextSecondary
+                                "2. ဘာ Down မလဲ?",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = FetchColors.TextPrimary
                             )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                FilterChip(
+                                    selected = ui.downloadMode == DownloadMode.VIDEO_ONLY,
+                                    onClick = { onModeChange(DownloadMode.VIDEO_ONLY) },
+                                    leadingIcon = { Icon(Icons.Rounded.Videocam, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                    label = { Text("Video (.mp4)") }
+                                )
+                                FilterChip(
+                                    selected = ui.downloadMode == DownloadMode.SRT_ONLY,
+                                    onClick = { onModeChange(DownloadMode.SRT_ONLY) },
+                                    leadingIcon = { Icon(Icons.Rounded.Subtitles, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                    label = { Text("SRT (.srt)") }
+                                )
+                                FilterChip(
+                                    selected = ui.downloadMode == DownloadMode.BOTH,
+                                    onClick = { onModeChange(DownloadMode.BOTH) },
+                                    label = { Text("Both (.mp4 + .srt)") }
+                                )
+                            }
                         }
+
+                        // Video quality selector (.mp4 editing-ready only)
+                        if (wantsVideo) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "Video Quality (.mp4 for editing)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = FetchColors.ElectricBlue
+                                )
+                                if (mp4Options.isEmpty() && !hasDirectMp4Url) {
+                                    Text(
+                                        "No .mp4 stream detected yet. Open Browser and tap Play briefly if needed.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = FetchColors.TextSecondary
+                                    )
+                                } else {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        mp4Options.forEach { opt ->
+                                            FilterChip(
+                                                selected = ui.selectedVideoOptionId == opt.id,
+                                                onClick = { onSelectVideoOption(opt.id) },
+                                                label = { Text("${opt.qualityLabel} · ${opt.detail}") }
+                                            )
+                                        }
+                                    }
+                                    val highestIsLow = mp4Options.all { it.resolutionScore < 7200 }
+                                    if (highestIsLow && !hasDirectMp4Url) {
+                                        TextButton(
+                                            onClick = {
+                                                onToggleWebView()
+                                                extractor.togglePlaybackInWebView()
+                                            },
+                                            contentPadding = PaddingValues(0.dp)
+                                        ) {
+                                            Text(
+                                                "720p/1080p လိုရင် Browser ထဲ Play ခဏနှိပ်ကြည့်ပါ",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = FetchColors.Amber
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Subtitle language selector (.srt)
+                        if (wantsSrt) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "Subtitle Language (.srt)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = FetchColors.Amber
+                                )
+                                if (snapshot.captionTracks.isEmpty()) {
+                                    Text(
+                                        "ဒီ video မှာ subtitle / CC မပါပါဘူး။",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = FetchColors.TextSecondary
+                                    )
+                                } else {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        snapshot.captionTracks.forEach { cap ->
+                                            val suffix = if (cap.isAutoGenerated) " (Auto)" else ""
+                                            FilterChip(
+                                                selected = ui.selectedCaptionId == cap.id,
+                                                onClick = { onSelectCaption(cap.id) },
+                                                label = { Text("${cap.label}$suffix") }
+                                            )
+                                        }
+                                    }
+                                    FilterChip(
+                                        selected = ui.stripSoundTags && ui.smartMergeFragments,
+                                        onClick = { onToggleCleanMerge(!(ui.stripSoundTags && ui.smartMergeFragments)) },
+                                        label = { Text("Clean [Music] & merge broken lines") }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Primary CTA button
+                        val ctaText = when (ui.downloadMode) {
+                            DownloadMode.VIDEO_ONLY -> "Download .MP4"
+                            DownloadMode.SRT_ONLY -> "Download Clean .SRT"
+                            DownloadMode.BOTH -> when {
+                                canDownloadVideo && canDownloadSrt -> "Download .MP4 + .SRT"
+                                canDownloadVideo -> "Download .MP4"
+                                else -> "Download Clean .SRT"
+                            }
+                        }
+
                         Button(
-                            onClick = { onFetchCaption(cap) },
-                            enabled = !ui.isFetchingCaption,
-                            colors = ButtonDefaults.buttonColors(containerColor = FetchColors.Amber, contentColor = FetchColors.Canvas)
+                            onClick = onStartDownload,
+                            enabled = canStart,
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = FetchColors.Cobalt)
                         ) {
                             if (ui.isFetchingCaption) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = FetchColors.TextPrimary
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Preparing .SRT…", fontWeight = FontWeight.Bold)
                             } else {
-                                Text("Get .SRT", fontWeight = FontWeight.Bold)
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(ctaText, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
             }
-        }
-
-        // Adaptive HD MP4 + Audio Mux options
-        if (videoOnlyTracks.isNotEmpty() && bestAudio != null) {
-            item {
-                Text(
-                    "HD Video + Audio (Lossless MediaMuxer)",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = FetchColors.Green
-                )
-            }
-            items(videoOnlyTracks.filter { it.mimeType == "video/mp4" }.ifEmpty { videoOnlyTracks }, key = { "mux_${it.id}" }) { vid ->
-                StreamRowCard(
-                    title = "${vid.qualityLabel} + Audio (MP4)",
-                    subtitle = formatSizeAndMime(vid.contentLength, bestAudio.contentLength, vid.mimeType),
-                    actionLabel = "Fast Mux",
-                    accentColor = FetchColors.Green,
-                    onClick = { onDownloadMuxPair(vid, bestAudio) }
-                )
-            }
-        }
-
-        // Direct / Muxed / Audio-only tracks
-        if (muxedTracks.isNotEmpty() || audioTracks.isNotEmpty()) {
-            item {
-                Text(
-                    "Direct Streams & Audio",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = FetchColors.ElectricBlue
-                )
-            }
-            items(muxedTracks + audioTracks, key = { it.id }) { track ->
-                StreamRowCard(
-                    title = track.qualityLabel,
-                    subtitle = formatSingleSize(track.contentLength, track.mimeType),
-                    actionLabel = "Download",
-                    accentColor = FetchColors.ElectricBlue,
-                    onClick = { onDownloadSingle(track) }
-                )
-            }
-        }
-
-        // Extractor hint when empty
-        if (snapshot.mediaTracks.isEmpty() && snapshot.captionTracks.isEmpty()) {
+        } else if (snapshot.hasFinishedScan && !snapshot.isLoading) {
             item {
                 Surface(
                     color = FetchColors.SurfaceInset,
@@ -400,14 +453,9 @@ fun FetchScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("No .mp4 or caption found yet", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            "Tip: Real WebView Capture",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = FetchColors.ElectricBlue
-                        )
-                        Text(
-                            "1. Paste a video link and tap Extract Page.\n" +
-                                "2. Tap Browser if a page asks for Play, CC, or sign-in — streams & captions are captured automatically as the player loads.",
+                            "Tap Browser above and play the video for a second so JiroFetch can capture the active stream.",
                             style = MaterialTheme.typography.bodySmall,
                             color = FetchColors.TextSecondary
                         )
@@ -416,68 +464,81 @@ fun FetchScreen(
             }
         }
 
-        if (snapshot.logs.isNotEmpty()) {
+        // Inline live transfer summary so user sees progress immediately
+        val currentTask = activeTasks.firstOrNull {
+            it.state == TaskState.QUEUED || it.state == TaskState.DOWNLOADING || it.state == TaskState.MUXING
+        }
+        if (currentTask != null) {
             item {
-                Text(
-                    snapshot.logs.takeLast(4).joinToString("\n"),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = FetchColors.TextSecondary
-                )
+                Surface(
+                    color = FetchColors.Surface,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, FetchColors.ElectricBlue),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                currentTask.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onOpenQueue, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                Text("Queue")
+                            }
+                        }
+                        if (currentTask.state == TaskState.MUXING || currentTask.totalBytes <= 0L) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp)))
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { currentTask.progressFraction },
+                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                            )
+                        }
+                        val speedMb = currentTask.speedBytesPerSec / (1024f * 1024f)
+                        val pct = if (currentTask.totalBytes > 0L) (currentTask.progressFraction * 100f).toInt() else 0
+                        Text(
+                            if (currentTask.state == TaskState.MUXING) "Muxing .MP4…"
+                            else String.format("%d%% · %.2f MB/s", pct, speedMb),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = FetchColors.ElectricBlue
+                        )
+                    }
+                }
+            }
+        }
+
+        if (ui.lastSavedSrtFile != null && ui.srtResult.cues.isNotEmpty()) {
+            item {
+                Surface(
+                    color = FetchColors.Surface,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, FetchColors.Amber),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(ui.lastSavedSrtFile.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${ui.srtResult.cues.size} cues saved to Download/JiroFetch", style = MaterialTheme.typography.bodySmall, color = FetchColors.TextSecondary)
+                        }
+                        TextButton(onClick = onOpenSrtLab) {
+                            Text("Preview", color = FetchColors.Amber)
+                        }
+                    }
+                }
             }
         }
     }
-}
-
-@Composable
-private fun StreamRowCard(
-    title: String,
-    subtitle: String,
-    actionLabel: String,
-    accentColor: androidx.compose.ui.graphics.Color,
-    onClick: () -> Unit
-) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = FetchColors.Surface),
-        border = BorderStroke(1.dp, FetchColors.Hairline),
-        shape = RoundedCornerShape(12.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Icon(Icons.Rounded.Videocam, contentDescription = null, tint = accentColor)
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleSmall)
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = FetchColors.TextSecondary)
-            }
-            Button(
-                onClick = onClick,
-                colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = FetchColors.Canvas)
-            ) {
-                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(actionLabel, fontWeight = FontWeight.Bold)
-            }
-        }
-    }
-}
-
-private fun formatSingleSize(bytes: Long?, mime: String): String {
-    val sizeStr = if (bytes != null && bytes > 0L) {
-        String.format("%.1f MB", bytes / (1024f * 1024f))
-    } else {
-        "Size unknown"
-    }
-    return "$sizeStr · $mime"
-}
-
-private fun formatSizeAndMime(vBytes: Long?, aBytes: Long?, mime: String): String {
-    val total = if (vBytes != null && aBytes != null) vBytes + aBytes else vBytes
-    val sizeStr = if (total != null && total > 0L) {
-        "~${String.format("%.1f MB", total / (1024f * 1024f))}"
-    } else {
-        "Adaptive stream"
-    }
-    return "$sizeStr · $mime + M4A"
 }

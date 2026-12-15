@@ -8,6 +8,7 @@ import android.os.Looper
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -24,7 +25,9 @@ data class ExtractionSnapshot(
     val title: String = "",
     val thumbnailUrl: String? = null,
     val isLoading: Boolean = false,
+    val hasFinishedScan: Boolean = false,
     val loadProgress: Int = 0,
+    val errorMessage: String? = null,
     val mediaTracks: List<ExtractedMediaTrack> = emptyList(),
     val captionTracks: List<ExtractedCaptionTrack> = emptyList(),
     val logs: List<String> = emptyList()
@@ -98,12 +101,32 @@ class WebViewExtractorController(context: Context) {
                 _snapshot.update {
                     it.copy(
                         isLoading = false,
+                        hasFinishedScan = true,
                         currentUrl = url ?: it.currentUrl,
                         loadProgress = 100
                     )
                 }
                 scheduleDomInspection(500L)
                 scheduleDomInspection(1800L)
+                scheduleMutedBufferProbe(900L)
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                if (request?.isForMainFrame == true) {
+                    val desc = error?.description?.toString()?.takeIf { it.isNotBlank() } ?: "Page load error"
+                    _snapshot.update {
+                        it.copy(
+                            isLoading = false,
+                            hasFinishedScan = true,
+                            errorMessage = desc
+                        )
+                    }
+                    appendLog("Page error: $desc")
+                }
             }
 
             override fun shouldInterceptRequest(
@@ -220,6 +243,8 @@ class WebViewExtractorController(context: Context) {
                 currentUrl = url,
                 title = "",
                 thumbnailUrl = null,
+                hasFinishedScan = false,
+                errorMessage = null,
                 mediaTracks = emptyList(),
                 captionTracks = emptyList()
             )
@@ -229,6 +254,36 @@ class WebViewExtractorController(context: Context) {
 
     private fun scheduleDomInspection(delayMs: Long) {
         mainHandler.postDelayed({ inspectDomAndPlayer() }, delayMs)
+    }
+
+    private fun scheduleMutedBufferProbe(delayMs: Long) {
+        mainHandler.postDelayed({
+            val playJs = """
+                (function() {
+                    var v = document.querySelector('video');
+                    if (v && v.paused) {
+                        v.setAttribute('data-jf-probe', '1');
+                        v.muted = true;
+                        var p = v.play();
+                        if (p && typeof p.catch === 'function') p.catch(function(){});
+                    }
+                })();
+            """.trimIndent()
+            runCatching { webView.evaluateJavascript(playJs, null) }
+            mainHandler.postDelayed({
+                val pauseJs = """
+                    (function() {
+                        var v = document.querySelector('video[data-jf-probe="1"]');
+                        if (v) {
+                            v.removeAttribute('data-jf-probe');
+                            if (!v.paused) v.pause();
+                        }
+                    })();
+                """.trimIndent()
+                runCatching { webView.evaluateJavascript(pauseJs, null) }
+                inspectDomAndPlayer()
+            }, 2200L)
+        }, delayMs)
     }
 
     private fun inspectDomAndPlayer() {
