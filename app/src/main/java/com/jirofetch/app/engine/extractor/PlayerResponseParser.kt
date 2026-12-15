@@ -14,6 +14,7 @@ enum class TrackKind {
 }
 
 enum class TrackSource {
+    INNERTUBE_DIRECT,
     PLAYER_METADATA,
     LIVE_NETWORK,
     DOM_ELEMENT
@@ -96,10 +97,12 @@ object PlayerResponseParser {
         }
 
         if (lower.contains("googlevideo.com/videoplayback")) {
+            if (lower.contains("sabr=1")) return null
             val q = parseQueryParams(cleanUrl)
             val mime = q["mime"]?.lowercase().orEmpty()
             val itag = q["itag"]?.toIntOrNull()
             val clen = q["clen"]?.toLongOrNull()
+            if (itag == null && mime.isBlank()) return null
             val kind = when {
                 mime.startsWith("audio/") || itag in setOf(139, 140, 141, 249, 250, 251) -> TrackKind.AUDIO_ONLY
                 itag in setOf(18, 22, 37, 38) -> TrackKind.MUXED_VIDEO
@@ -123,6 +126,7 @@ object PlayerResponseParser {
                 mimeType = shortMime,
                 itag = itag,
                 contentLength = clen,
+                height = itagToHeight(itag),
                 headers = headers,
                 source = TrackSource.LIVE_NETWORK
             )
@@ -296,7 +300,8 @@ object PlayerResponseParser {
     fun parsePlayerResponseObject(
         pr: JsonObject,
         headers: Map<String, String> = emptyMap(),
-        pageUrl: String = ""
+        pageUrl: String = "",
+        sourceOverride: TrackSource = TrackSource.PLAYER_METADATA
     ): PageInspectionResult {
         val details = pr.getAsJsonObject("videoDetails")
         val title = details?.get("title")?.asString.orEmpty().trim()
@@ -307,10 +312,10 @@ object PlayerResponseParser {
         val streamingData = pr.getAsJsonObject("streamingData")
         if (streamingData != null) {
             streamingData.getAsJsonArray("formats")?.forEach { el ->
-                parseFormatNode(el.asJsonObject, isMuxed = true, headers, pageUrl)?.let { media += it }
+                parseFormatNode(el.asJsonObject, isMuxed = true, headers, pageUrl, sourceOverride)?.let { media += it }
             }
             streamingData.getAsJsonArray("adaptiveFormats")?.forEach { el ->
-                parseFormatNode(el.asJsonObject, isMuxed = false, headers, pageUrl)?.let { media += it }
+                parseFormatNode(el.asJsonObject, isMuxed = false, headers, pageUrl, sourceOverride)?.let { media += it }
             }
         }
 
@@ -354,7 +359,8 @@ object PlayerResponseParser {
         obj: JsonObject,
         isMuxed: Boolean,
         headers: Map<String, String>,
-        pageUrl: String = ""
+        pageUrl: String = "",
+        sourceOverride: TrackSource = TrackSource.PLAYER_METADATA
     ): ExtractedMediaTrack? {
         val rawUrl = resolveUrl(pageUrl, obj.get("url")?.asString?.trim().orEmpty())
         if (!rawUrl.startsWith("http", ignoreCase = true)) return null
@@ -362,7 +368,7 @@ object PlayerResponseParser {
         val mimeBase = mimeFull.substringBefore(';').trim().ifBlank { "video/mp4" }
         val itag = obj.get("itag")?.asInt
         val width = obj.get("width")?.asInt
-        val height = obj.get("height")?.asInt
+        val height = obj.get("height")?.asInt ?: itagToHeight(itag)
         val bitrate = obj.get("bitrate")?.asLong
         val clen = obj.get("contentLength")?.asString?.toLongOrNull()
         val qualityLabel = obj.get("qualityLabel")?.asString
@@ -380,7 +386,7 @@ object PlayerResponseParser {
             rawUrl
         }
         return ExtractedMediaTrack(
-            id = "pr_${itag ?: cleanUrl.hashCode()}_$mimeBase",
+            id = "${sourceOverride.name.lowercase()}_${itag ?: cleanUrl.hashCode()}_$mimeBase",
             url = rawUrl,
             cleanUrl = cleanUrl,
             kind = kind,
@@ -392,8 +398,15 @@ object PlayerResponseParser {
             width = width,
             height = height,
             headers = headers,
-            source = TrackSource.PLAYER_METADATA
+            source = sourceOverride
         )
+    }
+
+    private fun sourcePriority(source: TrackSource): Int = when (source) {
+        TrackSource.INNERTUBE_DIRECT -> 3
+        TrackSource.LIVE_NETWORK -> 2
+        TrackSource.PLAYER_METADATA -> 1
+        TrackSource.DOM_ELEMENT -> 0
     }
 
     fun deduplicateMedia(items: List<ExtractedMediaTrack>): List<ExtractedMediaTrack> {
@@ -403,13 +416,12 @@ object PlayerResponseParser {
             val existing = byKey[key]
             val incomingWins = when {
                 existing == null -> true
-                item.source == TrackSource.LIVE_NETWORK && existing.source != TrackSource.LIVE_NETWORK -> true
-                existing.source == TrackSource.LIVE_NETWORK && item.source != TrackSource.LIVE_NETWORK -> false
+                sourcePriority(item.source) > sourcePriority(existing.source) -> true
+                sourcePriority(item.source) < sourcePriority(existing.source) -> false
                 else -> (item.contentLength ?: 0L) > (existing.contentLength ?: 0L)
             }
             if (incomingWins) {
-                // Keep richer metadata (width/height/contentLength) from PLAYER_METADATA while preserving LIVE_NETWORK URL & headers
-                val merged = if (existing != null && item.source == TrackSource.LIVE_NETWORK) {
+                val merged = if (existing != null) {
                     item.copy(
                         contentLength = item.contentLength ?: existing.contentLength,
                         bitrate = item.bitrate ?: existing.bitrate,
@@ -423,7 +435,7 @@ object PlayerResponseParser {
             }
         }
         return byKey.values.sortedWith(
-            compareByDescending<ExtractedMediaTrack> { it.source == TrackSource.LIVE_NETWORK }
+            compareByDescending<ExtractedMediaTrack> { sourcePriority(it.source) }
                 .thenByDescending { it.mimeType == "video/mp4" || it.mimeType == "audio/mp4" }
                 .thenByDescending { it.height ?: 0 }
                 .thenByDescending { it.bitrate ?: 0L }
@@ -456,6 +468,16 @@ object PlayerResponseParser {
             compareBy<ExtractedCaptionTrack> { it.isAutoGenerated }
                 .thenBy { it.languageCode }
         )
+    }
+
+    fun itagToHeight(itag: Int?): Int? = when (itag) {
+        18, 134, 243, 396 -> 360
+        135, 244, 397 -> 480
+        22, 136, 247, 298, 398 -> 720
+        137, 248, 299, 399 -> 1080
+        264, 271, 400 -> 1440
+        266, 313, 401 -> 2160
+        else -> null
     }
 
     fun itagToQualityLabel(itag: Int?): String? = when (itag) {
@@ -503,7 +525,7 @@ object PlayerResponseParser {
         val bestM4aAudio = tracks
             .filter { it.kind == TrackKind.AUDIO_ONLY && it.mimeType.equals("audio/mp4", ignoreCase = true) }
             .sortedWith(
-                compareByDescending<ExtractedMediaTrack> { it.source == TrackSource.LIVE_NETWORK }
+                compareByDescending<ExtractedMediaTrack> { sourcePriority(it.source) }
                     .thenByDescending { it.bitrate ?: 0L }
                     .thenByDescending { it.contentLength ?: 0L }
             )
@@ -524,15 +546,16 @@ object PlayerResponseParser {
             } else {
                 ".mp4"
             }
-            val liveReady = v.source == TrackSource.LIVE_NETWORK && (pairAudio == null || pairAudio.source == TrackSource.LIVE_NETWORK)
+            val directOrLive = (v.source == TrackSource.INNERTUBE_DIRECT || v.source == TrackSource.LIVE_NETWORK) &&
+                (pairAudio == null || pairAudio.source == TrackSource.INNERTUBE_DIRECT || pairAudio.source == TrackSource.LIVE_NETWORK)
             val detail = buildString {
                 append(sizeLabel)
                 if (pairAudio != null) append(" · HD Mux")
-                if (liveReady) append(" · Ready")
+                if (directOrLive) append(" · Ready")
             }
             val isAv1 = v.itag in 394..401
             val score = resolutionRankScore(cleanRes, v.height, v.kind == TrackKind.MUXED_VIDEO) +
-                (if (liveReady) 50 else 0) -
+                (if (v.source == TrackSource.INNERTUBE_DIRECT) 80 else if (directOrLive) 50 else 0) -
                 (if (isAv1) 20 else 0)
             rawOptions += EditableMp4Option(
                 id = if (pairAudio != null) "mux_${v.id}_${pairAudio.id}" else v.id,

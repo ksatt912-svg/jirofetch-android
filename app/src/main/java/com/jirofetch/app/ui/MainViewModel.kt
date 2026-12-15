@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.jirofetch.app.engine.extractor.EditableMp4Option
 import com.jirofetch.app.engine.extractor.ExtractedCaptionTrack
+import com.jirofetch.app.engine.extractor.InnertubePlayerClient
 import com.jirofetch.app.engine.extractor.PlayerResponseParser
 import com.jirofetch.app.engine.extractor.TrackSource
 import com.jirofetch.app.engine.extractor.WebViewExtractorController
@@ -144,7 +145,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_ui.value.isProbingHd) return
         _ui.update { it.copy(isProbingHd = true, bannerMessage = null) }
         viewModelScope.launch {
-            val found = extractor.forceHdQualityProbe(5500L)
+            val videoId = InnertubePlayerClient.extractVideoId(_ui.value.urlInput)
+                ?: InnertubePlayerClient.extractVideoId(extractionSnapshot.value.currentUrl)
+            var foundDirectHd = false
+            if (videoId != null) {
+                val direct = InnertubePlayerClient.fetchDirectStreams(videoId)
+                if (direct.mediaTracks.isNotEmpty()) {
+                    extractor.mergeExternalTracks(
+                        title = direct.title,
+                        thumbnailUrl = direct.thumbnailUrl,
+                        mediaTracks = direct.mediaTracks,
+                        captionTracks = direct.captionTracks,
+                        note = direct.statusNote
+                    )
+                    foundDirectHd = direct.mediaTracks.any { (it.height ?: 0) >= 720 && it.mimeType.equals("video/mp4", true) }
+                }
+            }
+            val found = foundDirectHd || extractor.forceHdQualityProbe(5000L)
             _ui.update {
                 it.copy(
                     isProbingHd = false,
@@ -173,6 +190,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         extractor.loadUrl(normalized)
+        val ytVideoId = InnertubePlayerClient.extractVideoId(normalized)
+        if (ytVideoId != null) {
+            viewModelScope.launch {
+                val direct = InnertubePlayerClient.fetchDirectStreams(ytVideoId)
+                if (direct.mediaTracks.isNotEmpty() || direct.captionTracks.isNotEmpty()) {
+                    extractor.mergeExternalTracks(
+                        title = direct.title,
+                        thumbnailUrl = direct.thumbnailUrl,
+                        mediaTracks = direct.mediaTracks,
+                        captionTracks = direct.captionTracks,
+                        note = direct.statusNote
+                    )
+                }
+            }
+        }
     }
 
     fun startSelectedDownload() {
@@ -218,7 +250,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         switchToQueue: Boolean
     ) {
         val isGoogleVideo = initialOption.videoTrack.cleanUrl.contains("googlevideo.com", ignoreCase = true)
-        val needsLiveUpgrade = isGoogleVideo && initialOption.videoTrack.source != TrackSource.LIVE_NETWORK
+        val needsLiveUpgrade = isGoogleVideo &&
+            initialOption.videoTrack.source != TrackSource.INNERTUBE_DIRECT &&
+            initialOption.videoTrack.source != TrackSource.LIVE_NETWORK
         if (!needsLiveUpgrade) {
             enqueueVideoOption(initialOption, rawTitle)
             if (switchToQueue) _ui.update { it.copy(activeTab = AppTab.QUEUE) }

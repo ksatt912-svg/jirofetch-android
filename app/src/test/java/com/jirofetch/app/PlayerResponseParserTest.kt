@@ -193,5 +193,24 @@ class PlayerResponseParserTest {
         assertEquals(472_000_000L, merged.first().contentLength)
     }
 
+    @Test
+    fun `extractVideoId parses watch, short, and youtu-be urls and maps itag height`() {
+        assertEquals(
+            "yfnoAZOPiKg",
+            com.jirofetch.app.engine.extractor.InnertubePlayerClient.extractVideoId("https://youtu.be/yfnoAZOPiKg?is=bqt2nF")
+        )
+        assertEquals(
+            "yfnoAZOPiKg",
+            com.jirofetch.app.engine.extractor.InnertubePlayerClient.extractVideoId("https://m.youtube.com/watch?v=yfnoAZOPiKg&t=10s")
+        )
+        assertEquals(
+            "yfnoAZOPiKg",
+            com.jirofetch.app.engine.extractor.InnertubePlayerClient.extractVideoId("https://www.youtube.com/shorts/yfnoAZOPiKg")
+        )
+        assertEquals(1080, PlayerResponseParser.itagToHeight(137))
+        assertEquals(720, PlayerResponseParser.itagToHeight(136))
+        assertEquals(null, PlayerResponseParser.inferMediaTrackFromUrl("https://rr1.googlevideo.com/videoplayback?expire=1&sabr=1"))
+    }
+
     private fun assertFalse(condition: Boolean) = org.junit.Assert.assertFalse(condition)
 }

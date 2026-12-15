@@ -174,10 +174,12 @@ class WebViewExtractorController(context: Context) {
                 val reqUrl = request?.url?.toString() ?: return null
                 val headers = buildLiveRequestHeaders(reqUrl, request.requestHeaders)
 
-                val mediaTrack = PlayerResponseParser.inferMediaTrackFromUrl(reqUrl, headers)
-                if (mediaTrack != null) {
-                    addMediaTracks(listOf(mediaTrack), "Captured ${mediaTrack.qualityLabel}")
-                    liveMediaEvents.tryEmit(mediaTrack)
+                if (request.method.equals("GET", ignoreCase = true)) {
+                    val mediaTrack = PlayerResponseParser.inferMediaTrackFromUrl(reqUrl, headers)
+                    if (mediaTrack != null) {
+                        addMediaTracks(listOf(mediaTrack), "Captured ${mediaTrack.qualityLabel}")
+                        liveMediaEvents.tryEmit(mediaTrack)
+                    }
                 }
 
                 val captionTrack = PlayerResponseParser.inferCaptionTrackFromUrl(reqUrl, headers)
@@ -208,6 +210,28 @@ class WebViewExtractorController(context: Context) {
             appendLog("Loading $normalized")
             webView.loadUrl(normalized)
         }
+    }
+
+    fun mergeExternalTracks(
+        title: String,
+        thumbnailUrl: String?,
+        mediaTracks: List<ExtractedMediaTrack>,
+        captionTracks: List<ExtractedCaptionTrack>,
+        note: String
+    ) {
+        _snapshot.update { cur ->
+            cur.copy(
+                title = cur.title.ifBlank { title },
+                thumbnailUrl = cur.thumbnailUrl ?: thumbnailUrl
+            )
+        }
+        if (mediaTracks.isNotEmpty()) {
+            addMediaTracks(mediaTracks, note)
+        }
+        if (captionTracks.isNotEmpty()) {
+            addCaptionTracks(captionTracks, "Found ${captionTracks.size} caption(s)")
+        }
+        if (note.isNotBlank()) appendLog(note)
     }
 
     fun reloadAndRescan() {

@@ -114,7 +114,7 @@ fun FetchScreen(
             Surface(color = FetchColors.Surface, modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -129,27 +129,33 @@ fun FetchScreen(
                         ) {
                             Text(
                                 "YouTube",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = FetchColors.TextPrimary
+                                style = MaterialTheme.typography.labelLarge,
+                                color = FetchColors.TextPrimary,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                         Spacer(Modifier.weight(1f))
-                        TextButton(onClick = onProbeHd) {
-                            Text("HD", color = FetchColors.Amber, fontWeight = FontWeight.Bold)
+                        TextButton(
+                            onClick = onProbeHd,
+                            contentPadding = PaddingValues(horizontal = 6.dp)
+                        ) {
+                            Text("HD", color = FetchColors.Amber, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                         }
-                        TextButton(onClick = { extractor.togglePlaybackInWebView() }) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Text("Play")
+                        IconButton(onClick = { extractor.togglePlaybackInWebView() }) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Play/Pause")
                         }
-                        TextButton(onClick = { extractor.triggerCaptionsInPlayer() }) {
-                            Icon(Icons.Rounded.ClosedCaption, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Text("CC")
+                        IconButton(onClick = { extractor.triggerCaptionsInPlayer() }) {
+                            Icon(Icons.Rounded.ClosedCaption, contentDescription = "Toggle CC")
                         }
                         IconButton(onClick = { extractor.scanNow() }) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "Rescan")
                         }
-                        TextButton(onClick = onToggleWebView) {
-                            Text("Done", color = FetchColors.ElectricBlue, fontWeight = FontWeight.Bold)
+                        TextButton(
+                            onClick = onToggleWebView,
+                            contentPadding = PaddingValues(horizontal = 8.dp)
+                        ) {
+                            Text("Done", color = FetchColors.ElectricBlue, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                         }
                     }
                     if (snapshot.isLoading) {
