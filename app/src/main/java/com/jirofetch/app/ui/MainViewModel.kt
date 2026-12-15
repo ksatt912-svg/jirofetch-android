@@ -116,7 +116,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleWebView(visible: Boolean? = null) {
-        _ui.update { cur -> cur.copy(showWebView = visible ?: !cur.showWebView) }
+        val next = visible ?: !_ui.value.showWebView
+        _ui.update { it.copy(showWebView = next) }
+        if (next) {
+            extractor.ensureBrowserHasPage(_ui.value.urlInput)
+        }
     }
 
     fun setDownloadMode(mode: DownloadMode) {

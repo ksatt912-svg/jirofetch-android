@@ -52,9 +52,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.zIndex
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -105,17 +104,14 @@ fun FetchScreen(
             (wantsSrt && snapshot.captionTracks.isNotEmpty())
         )
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        // Permanently mounted full-width WebView host (never recycled by LazyColumn, real HD viewport)
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .zIndex(if (ui.showWebView) 2f else 0f)
-                .alpha(if (ui.showWebView) 1f else 0f)
-                .background(FetchColors.Canvas)
-        ) {
-            if (ui.showWebView) {
-                Surface(color = FetchColors.Surface, modifier = Modifier.fillMaxWidth()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(FetchColors.Canvas)
+    ) {
+        if (ui.showWebView) {
+            Surface(color = FetchColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -126,11 +122,17 @@ fun FetchScreen(
                         }) {
                             Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
                         }
-                        Text(
-                            "Browser",
-                            style = MaterialTheme.typography.titleSmall,
-                            modifier = Modifier.weight(1f)
-                        )
+                        TextButton(
+                            onClick = { extractor.loadUrl("https://m.youtube.com") },
+                            contentPadding = PaddingValues(horizontal = 6.dp)
+                        ) {
+                            Text(
+                                "YouTube",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = FetchColors.TextPrimary
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
                         TextButton(onClick = { extractor.togglePlaybackInWebView() }) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                             Text("Play")
@@ -143,36 +145,24 @@ fun FetchScreen(
                             Icon(Icons.Rounded.Refresh, contentDescription = "Rescan")
                         }
                         TextButton(onClick = onToggleWebView) {
-                            Text("Done", color = FetchColors.ElectricBlue)
+                            Text("Done", color = FetchColors.ElectricBlue, fontWeight = FontWeight.Bold)
                         }
+                    }
+                    if (snapshot.isLoading) {
+                        LinearProgressIndicator(
+                            progress = { (snapshot.loadProgress / 100f).coerceIn(0.05f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(3.dp)
+                        )
                     }
                 }
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .background(FetchColors.SurfaceInset)
-            ) {
-                AndroidView(
-                    factory = {
-                        (extractor.webView.parent as? ViewGroup)?.removeView(extractor.webView)
-                        extractor.webView
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
         }
 
-        // Main Fetch UI sits cleanly on top when Browser overlay is closed
-        Surface(
-            color = FetchColors.Canvas,
-            modifier = Modifier
-                .fillMaxSize()
-                .zIndex(1f)
-        ) {
+        if (!ui.showWebView) {
             LazyColumn(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -552,6 +542,28 @@ fun FetchScreen(
             }
         }
             }
+        }
+
+        // Single non-overlapping WebView host slot at bottom (1dp when collapsed, full weight(1f) when Browser open)
+        Box(
+            modifier = if (ui.showWebView) {
+                Modifier.fillMaxWidth().weight(1f).background(FetchColors.Canvas)
+            } else {
+                Modifier.fillMaxWidth().height(1.dp).clipToBounds()
+            }
+        ) {
+            AndroidView(
+                factory = {
+                    (extractor.webView.parent as? ViewGroup)?.removeView(extractor.webView)
+                    extractor.webView.apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }

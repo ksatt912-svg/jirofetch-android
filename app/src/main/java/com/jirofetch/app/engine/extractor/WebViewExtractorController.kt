@@ -72,6 +72,7 @@ class WebViewExtractorController(context: Context) {
     val webView: WebView = WebView(context.applicationContext).apply {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        setBackgroundColor(android.graphics.Color.parseColor("#0A1020"))
 
         settings.apply {
             javaScriptEnabled = true
@@ -83,6 +84,9 @@ class WebViewExtractorController(context: Context) {
             displayZoomControls = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             cacheMode = WebSettings.LOAD_DEFAULT
+            userAgentString = userAgentString
+                .replace("; wv", "")
+                .replace("Version/4.0 ", "")
         }
         lastUserAgent = settings.userAgentString.orEmpty()
 
@@ -175,6 +179,16 @@ class WebViewExtractorController(context: Context) {
                 }
 
                 return null
+            }
+        }
+    }
+
+    fun ensureBrowserHasPage(candidateUrl: String) {
+        mainHandler.post {
+            val current = webView.url.orEmpty()
+            if (current.isBlank() || current == "about:blank") {
+                val target = normalizeInputUrl(candidateUrl).ifBlank { "https://m.youtube.com" }
+                loadUrl(target)
             }
         }
     }
