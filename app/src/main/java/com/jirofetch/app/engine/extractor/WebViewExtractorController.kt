@@ -14,11 +14,19 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.google.gson.Gson
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URI
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class ExtractionSnapshot(
     val currentUrl: String = "",
@@ -33,17 +41,29 @@ data class ExtractionSnapshot(
     val logs: List<String> = emptyList()
 )
 
+private data class CapturedCaptionEvent(
+    val url: String,
+    val languageCode: String,
+    val isAuto: Boolean,
+    val body: String
+)
+
 /**
- * Holds a real Android WebView instance to load video pages interactively, capture
- * live browser stream/caption requests, and inspect page/player metadata exposed by the DOM.
+ * Holds a real Android WebView instance to load video pages interactively, passively observe
+ * live stream and caption responses from the browser's own player, and inspect DOM metadata.
  */
 class WebViewExtractorController(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val gson = Gson()
     private val _snapshot = MutableStateFlow(ExtractionSnapshot())
     val snapshot: StateFlow<ExtractionSnapshot> = _snapshot.asStateFlow()
 
     private val rawMedia = mutableListOf<ExtractedMediaTrack>()
     private val rawCaptions = mutableListOf<ExtractedCaptionTrack>()
+    private val capturedCaptionBodies = ConcurrentHashMap<String, String>()
+    private val pendingWebFetches = ConcurrentHashMap<String, CompletableDeferred<String?>>()
+    private val captionBodyEvents = MutableSharedFlow<CapturedCaptionEvent>(extraBufferCapacity = 16)
+    private val liveMediaEvents = MutableSharedFlow<ExtractedMediaTrack>(extraBufferCapacity = 32)
     private val lock = Any()
     private var lastBaseKey: String = ""
     private var lastUserAgent: String = ""
@@ -71,6 +91,9 @@ class WebViewExtractorController(context: Context) {
         webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 _snapshot.update { it.copy(loadProgress = newProgress) }
+                if (newProgress >= 30) {
+                    installCaptionObserverJs()
+                }
             }
 
             override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -85,14 +108,17 @@ class WebViewExtractorController(context: Context) {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 if (url != null) handlePageTransition(url, forceReset = true)
                 _snapshot.update { it.copy(isLoading = true, currentUrl = url ?: it.currentUrl) }
+                installCaptionObserverJs()
             }
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 if (url != null) {
                     val transition = handlePageTransition(url, forceReset = isReload)
                     if (transition) {
+                        installCaptionObserverJs()
                         scheduleDomInspection(900L)
                         scheduleDomInspection(2200L)
+                        scheduleMutedBufferProbe(1200L)
                     }
                 }
             }
@@ -106,6 +132,7 @@ class WebViewExtractorController(context: Context) {
                         loadProgress = 100
                     )
                 }
+                installCaptionObserverJs()
                 scheduleDomInspection(500L)
                 scheduleDomInspection(1800L)
                 scheduleMutedBufferProbe(900L)
@@ -134,11 +161,12 @@ class WebViewExtractorController(context: Context) {
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val reqUrl = request?.url?.toString() ?: return null
-                val headers = buildHeaders(reqUrl, request.requestHeaders)
+                val headers = buildLiveRequestHeaders(reqUrl, request.requestHeaders)
 
                 val mediaTrack = PlayerResponseParser.inferMediaTrackFromUrl(reqUrl, headers)
                 if (mediaTrack != null) {
                     addMediaTracks(listOf(mediaTrack), "Captured ${mediaTrack.qualityLabel}")
+                    liveMediaEvents.tryEmit(mediaTrack)
                 }
 
                 val captionTrack = PlayerResponseParser.inferCaptionTrackFromUrl(reqUrl, headers)
@@ -172,27 +200,25 @@ class WebViewExtractorController(context: Context) {
     }
 
     fun scanNow() {
-        mainHandler.post { inspectDomAndPlayer() }
+        mainHandler.post {
+            installCaptionObserverJs()
+            inspectDomAndPlayer()
+        }
     }
 
     fun triggerCaptionsInPlayer() {
         mainHandler.post {
+            installCaptionObserverJs()
             val js = """
                 (function() {
+                    var mp = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                    if (mp) {
+                        try { if (typeof mp.loadModule === 'function') mp.loadModule('captions'); } catch(e) {}
+                        try { if (typeof mp.toggleSubtitlesOn === 'function') mp.toggleSubtitlesOn(); } catch(e) {}
+                    }
                     var btn = document.querySelector('.ytp-subtitles-button');
-                    if (btn) {
-                        var pressed = btn.getAttribute('aria-pressed');
-                        if (pressed !== 'true') btn.click();
-                        return 'clicked_ytp_cc';
-                    }
-                    var v = document.querySelector('video');
-                    if (v && v.textTracks && v.textTracks.length > 0) {
-                        for (var i = 0; i < v.textTracks.length; i++) {
-                            if (v.textTracks[i].mode !== 'showing') v.textTracks[i].mode = 'showing';
-                        }
-                        return 'enabled_text_tracks';
-                    }
-                    return 'no_cc_button';
+                    if (btn && btn.getAttribute('aria-pressed') !== 'true') btn.click();
+                    return 'ok';
                 })();
             """.trimIndent()
             webView.evaluateJavascript(js) { res ->
@@ -204,11 +230,17 @@ class WebViewExtractorController(context: Context) {
 
     fun togglePlaybackInWebView() {
         mainHandler.post {
+            installCaptionObserverJs()
             val js = """
                 (function() {
                     var v = document.querySelector('video');
                     if (!v) return 'no_video';
-                    if (v.paused) { v.muted = false; v.play(); return 'playing'; }
+                    if (v.paused) {
+                        v.muted = false;
+                        var p = v.play();
+                        if (p && p.catch) p.catch(function(){});
+                        return 'playing';
+                    }
                     v.pause();
                     return 'paused';
                 })();
@@ -220,8 +252,143 @@ class WebViewExtractorController(context: Context) {
         }
     }
 
+    /**
+     * Fetches the subtitle payload directly through the active WebView browser session:
+     * 1) Returns immediately if the live player already loaded this language.
+     * 2) Switches YouTube's live player to the selected language track and captures its response.
+     * 3) Falls back to in-page `fetch(url, { credentials: 'include' })` inside WebView.
+     */
+    suspend fun fetchCaptionViaWebView(
+        track: ExtractedCaptionTrack,
+        timeoutMs: Long = 7500L
+    ): String? {
+        val exactKey = "${track.languageCode.lowercase()}_${track.isAutoGenerated}"
+        val langKey = "lang:${track.languageCode.lowercase()}"
+        capturedCaptionBodies[exactKey]?.takeIf { it.isNotBlank() }?.let { return it }
+        capturedCaptionBodies[langKey]?.takeIf { it.isNotBlank() }?.let { return it }
+
+        mainHandler.post {
+            installCaptionObserverJs()
+            val langJson = gson.toJson(track.languageCode)
+            val vssJson = gson.toJson(track.vssId ?: "")
+            val isAutoJs = if (track.isAutoGenerated) "true" else "false"
+            val js = """
+                (function(lang, vssId, isAuto) {
+                    var mp = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                    if (mp) {
+                        try { if (typeof mp.loadModule === 'function') mp.loadModule('captions'); } catch(e) {}
+                        try {
+                            var list = (typeof mp.getOption === 'function') ? (mp.getOption('captions', 'tracklist') || []) : [];
+                            var target = null;
+                            for (var i = 0; i < list.length; i++) {
+                                var t = list[i];
+                                if (vssId && t.vss_id === vssId) { target = t; break; }
+                                if (t.languageCode && t.languageCode.toLowerCase() === lang.toLowerCase()) {
+                                    if (!target || ((t.kind === 'asr') === isAuto)) target = t;
+                                }
+                            }
+                            var opt = target || (vssId ? { languageCode: lang, vss_id: vssId } : { languageCode: lang });
+                            if (typeof mp.setOption === 'function') {
+                                mp.setOption('captions', 'track', {});
+                                setTimeout(function() {
+                                    try { mp.setOption('captions', 'track', opt); } catch(e2) {}
+                                }, 80);
+                            }
+                            if (typeof mp.toggleSubtitlesOn === 'function') mp.toggleSubtitlesOn();
+                        } catch(e) {}
+                    }
+                    var ccBtn = document.querySelector('.ytp-subtitles-button, button[aria-label*="Captions"], button[aria-label*="Subtitles"]');
+                    if (ccBtn && ccBtn.getAttribute('aria-pressed') !== 'true') {
+                        try { ccBtn.click(); } catch(e) {}
+                    }
+                    var v = document.querySelector('video');
+                    if (v && v.paused) {
+                        try {
+                            v.setAttribute('data-jf-cap-probe', '1');
+                            v.muted = true;
+                            var p = v.play();
+                            if (p && p.catch) p.catch(function(){});
+                        } catch(e) {}
+                    }
+                })($langJson, $vssJson, $isAutoJs);
+            """.trimIndent()
+            runCatching { webView.evaluateJavascript(js, null) }
+        }
+
+        val captured = withTimeoutOrNull(timeoutMs) {
+            captionBodyEvents
+                .filter { ev ->
+                    ev.body.isNotBlank() && (
+                        ev.languageCode.equals(track.languageCode, ignoreCase = true) ||
+                            ev.languageCode.startsWith(track.languageCode.substringBefore('-'), ignoreCase = true)
+                        )
+                }
+                .first()
+                .body
+        }
+
+        mainHandler.post {
+            val stopJs = """
+                (function(){
+                    var v = document.querySelector('video[data-jf-cap-probe="1"]');
+                    if (v) { v.removeAttribute('data-jf-cap-probe'); if (!v.paused) v.pause(); }
+                })();
+            """.trimIndent()
+            runCatching { webView.evaluateJavascript(stopJs, null) }
+        }
+
+        if (!captured.isNullOrBlank()) return captured
+
+        // Fallback: check cache again in case event fired before collector attached
+        capturedCaptionBodies[exactKey]?.takeIf { it.isNotBlank() }?.let { return it }
+        capturedCaptionBodies[langKey]?.takeIf { it.isNotBlank() }?.let { return it }
+
+        // Final in-page WebView fetch fallback (useful for non-YouTube VTT/SRT or tokenized URLs)
+        return fetchUrlInsideWebView(track.baseUrl, 4000L)
+    }
+
+    /**
+     * Ensures Chromium has buffered at least one live googlevideo.com stream for the current video
+     * before starting a parallel download (avoids HTTP 403 from unplayed ytInitialPlayerResponse URLs).
+     */
+    suspend fun ensureLiveMediaCaptured(timeoutMs: Long = 4500L): List<ExtractedMediaTrack> {
+        val currentLive = _snapshot.value.mediaTracks.filter { it.source == TrackSource.LIVE_NETWORK }
+        if (currentLive.isNotEmpty()) return _snapshot.value.mediaTracks
+
+        mainHandler.post { triggerMutedPlaybackForCapture(2800L) }
+        withTimeoutOrNull(timeoutMs) {
+            liveMediaEvents.first()
+        }
+        return _snapshot.value.mediaTracks
+    }
+
+    private suspend fun fetchUrlInsideWebView(url: String, timeoutMs: Long): String? {
+        val reqId = UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<String?>()
+        pendingWebFetches[reqId] = deferred
+        mainHandler.post {
+            val urlJson = gson.toJson(url)
+            val idJson = gson.toJson(reqId)
+            val js = """
+                (function(u, id) {
+                    fetch(u, { credentials: 'include' })
+                        .then(function(r) { return r.ok ? r.text() : ''; })
+                        .then(function(t) { window.JiroFetchBridge.onDirectFetchResult(id, t || ''); })
+                        .catch(function() { window.JiroFetchBridge.onDirectFetchResult(id, ''); });
+                })($urlJson, $idJson);
+            """.trimIndent()
+            runCatching { webView.evaluateJavascript(js, null) }
+                .onFailure { deferred.complete(null) }
+        }
+        return try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() }?.takeIf { it.isNotBlank() }
+        } finally {
+            pendingWebFetches.remove(reqId)
+        }
+    }
+
     fun getCurrentHeaders(targetUrl: String): Map<String, String> =
-        buildHeaders(targetUrl, emptyMap())
+        buildPageHeaders(targetUrl)
 
     fun destroy() {
         mainHandler.post {
@@ -238,6 +405,7 @@ class WebViewExtractorController(context: Context) {
             rawMedia.clear()
             rawCaptions.clear()
         }
+        capturedCaptionBodies.clear()
         _snapshot.update {
             it.copy(
                 currentUrl = url,
@@ -252,38 +420,101 @@ class WebViewExtractorController(context: Context) {
         return true
     }
 
+    private fun installCaptionObserverJs() {
+        val js = """
+            (function() {
+                if (window.__jfObsInstalled) return;
+                window.__jfObsInstalled = true;
+                function isCapUrl(u) {
+                    if (!u || typeof u !== 'string') return false;
+                    var l = u.toLowerCase();
+                    return l.indexOf('timedtext') !== -1 || l.indexOf('.vtt') !== -1 || l.indexOf('.srt') !== -1;
+                }
+                var origOpen = XMLHttpRequest.prototype.open;
+                var origSend = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.open = function(method, url) {
+                    this.__jfUrl = (typeof url === 'string') ? url : String(url || '');
+                    return origOpen.apply(this, arguments);
+                };
+                XMLHttpRequest.prototype.send = function() {
+                    if (isCapUrl(this.__jfUrl)) {
+                        this.addEventListener('load', function() {
+                            try {
+                                if (this.responseText && this.responseText.length > 0) {
+                                    window.JiroFetchBridge.onCaptionBodyCaptured(this.__jfUrl, this.responseText);
+                                }
+                            } catch(e) {}
+                        });
+                    }
+                    return origSend.apply(this, arguments);
+                };
+                if (window.fetch) {
+                    var origFetch = window.fetch;
+                    window.fetch = function(input, init) {
+                        var u = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                        var p = origFetch.apply(this, arguments);
+                        if (isCapUrl(u)) {
+                            p.then(function(resp) {
+                                try {
+                                    resp.clone().text().then(function(txt) {
+                                        if (txt && txt.length > 0) {
+                                            window.JiroFetchBridge.onCaptionBodyCaptured(u, txt);
+                                        }
+                                    }).catch(function(){});
+                                } catch(e) {}
+                            }).catch(function(){});
+                        }
+                        return p;
+                    };
+                }
+            })();
+        """.trimIndent()
+        runCatching { webView.evaluateJavascript(js, null) }
+    }
+
     private fun scheduleDomInspection(delayMs: Long) {
         mainHandler.postDelayed({ inspectDomAndPlayer() }, delayMs)
     }
 
     private fun scheduleMutedBufferProbe(delayMs: Long) {
+        mainHandler.postDelayed({ triggerMutedPlaybackForCapture(2800L) }, delayMs)
+    }
+
+    private fun triggerMutedPlaybackForCapture(durationMs: Long) {
+        installCaptionObserverJs()
+        val playJs = """
+            (function() {
+                var mp = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                if (mp) {
+                    try {
+                        if (typeof mp.setPlaybackQualityRange === 'function') {
+                            mp.setPlaybackQualityRange('hd720', 'hd1080');
+                        }
+                    } catch(e) {}
+                }
+                var v = document.querySelector('video');
+                if (v && v.paused) {
+                    v.setAttribute('data-jf-probe', '1');
+                    v.muted = true;
+                    var p = v.play();
+                    if (p && typeof p.catch === 'function') p.catch(function(){});
+                }
+            })();
+        """.trimIndent()
+        runCatching { webView.evaluateJavascript(playJs, null) }
         mainHandler.postDelayed({
-            val playJs = """
+            val pauseJs = """
                 (function() {
-                    var v = document.querySelector('video');
-                    if (v && v.paused) {
-                        v.setAttribute('data-jf-probe', '1');
-                        v.muted = true;
-                        var p = v.play();
-                        if (p && typeof p.catch === 'function') p.catch(function(){});
+                    var v = document.querySelector('video[data-jf-probe="1"]');
+                    if (v) {
+                        v.removeAttribute('data-jf-probe');
+                        if (!v.paused) v.pause();
                     }
                 })();
             """.trimIndent()
-            runCatching { webView.evaluateJavascript(playJs, null) }
-            mainHandler.postDelayed({
-                val pauseJs = """
-                    (function() {
-                        var v = document.querySelector('video[data-jf-probe="1"]');
-                        if (v) {
-                            v.removeAttribute('data-jf-probe');
-                            if (!v.paused) v.pause();
-                        }
-                    })();
-                """.trimIndent()
-                runCatching { webView.evaluateJavascript(pauseJs, null) }
-                inspectDomAndPlayer()
-            }, 2200L)
-        }, delayMs)
+            runCatching { webView.evaluateJavascript(pauseJs, null) }
+            inspectDomAndPlayer()
+        }, durationMs)
     }
 
     private fun inspectDomAndPlayer() {
@@ -306,13 +537,12 @@ class WebViewExtractorController(context: Context) {
                     if (ogVid && ogVid.content) out.domVideoUrls.push(ogVid.content);
 
                     var pr = null;
-                    if (window.ytInitialPlayerResponse) {
+                    var mp = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                    if (mp && typeof mp.getPlayerResponse === 'function') {
+                        pr = mp.getPlayerResponse();
+                    }
+                    if (!pr && window.ytInitialPlayerResponse) {
                         pr = window.ytInitialPlayerResponse;
-                    } else {
-                        var mp = document.getElementById('movie_player');
-                        if (mp && typeof mp.getPlayerResponse === 'function') {
-                            pr = mp.getPlayerResponse();
-                        }
                     }
                     if (pr) {
                         try { out.playerResponseJson = JSON.stringify(pr); } catch (e) {}
@@ -346,7 +576,7 @@ class WebViewExtractorController(context: Context) {
     private inner class Bridge {
         @JavascriptInterface
         fun onDomInspected(payloadJson: String, pageUrl: String) {
-            val headers = buildHeaders(pageUrl, emptyMap())
+            val headers = buildPageHeaders(pageUrl)
             val parsed = PlayerResponseParser.parseBridgePayload(payloadJson, headers, pageUrl)
             _snapshot.update { cur ->
                 cur.copy(
@@ -360,6 +590,31 @@ class WebViewExtractorController(context: Context) {
             if (parsed.captionTracks.isNotEmpty()) {
                 addCaptionTracks(parsed.captionTracks, "Found ${parsed.captionTracks.size} caption track(s)")
             }
+        }
+
+        @JavascriptInterface
+        fun onCaptionBodyCaptured(rawUrl: String, bodyText: String) {
+            if (bodyText.isBlank()) return
+            val fullUrl = PlayerResponseParser.resolveUrl(_snapshot.value.currentUrl, rawUrl)
+            val q = PlayerResponseParser.parseQueryParams(fullUrl)
+            val lang = (q["tlang"] ?: q["lang"] ?: "und").lowercase()
+            val isAuto = q["kind"].equals("asr", ignoreCase = true)
+            capturedCaptionBodies["${lang}_$isAuto"] = bodyText
+            capturedCaptionBodies["lang:$lang"] = bodyText
+            appendLog("Captured live subtitle body ($lang, ${bodyText.length} chars)")
+            captionBodyEvents.tryEmit(
+                CapturedCaptionEvent(
+                    url = fullUrl,
+                    languageCode = lang,
+                    isAuto = isAuto,
+                    body = bodyText
+                )
+            )
+        }
+
+        @JavascriptInterface
+        fun onDirectFetchResult(reqId: String, bodyText: String) {
+            pendingWebFetches.remove(reqId)?.complete(bodyText.takeIf { it.isNotBlank() })
         }
 
         @JavascriptInterface
@@ -402,9 +657,13 @@ class WebViewExtractorController(context: Context) {
         }
     }
 
-    private fun buildHeaders(url: String, reqHeaders: Map<String, String>): Map<String, String> {
+    /**
+     * Preserves Chromium's exact live request headers for intercepted media/caption URLs
+     * without injecting unrelated site cookies onto googlevideo.com CDN requests.
+     */
+    private fun buildLiveRequestHeaders(url: String, reqHeaders: Map<String, String>?): Map<String, String> {
         val out = linkedMapOf<String, String>()
-        reqHeaders.forEach { (k, v) ->
+        reqHeaders?.forEach { (k, v) ->
             if (!k.equals("Range", ignoreCase = true) && v.isNotBlank()) {
                 out[k] = v
             }
@@ -412,18 +671,28 @@ class WebViewExtractorController(context: Context) {
         if (out.keys.none { it.equals("User-Agent", ignoreCase = true) } && lastUserAgent.isNotBlank()) {
             out["User-Agent"] = lastUserAgent
         }
-        val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
-        if (!cookie.isNullOrBlank() && out.keys.none { it.equals("Cookie", ignoreCase = true) }) {
-            out["Cookie"] = cookie
+        if (!url.contains("googlevideo.com", ignoreCase = true)) {
+            val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+            if (!cookie.isNullOrBlank() && out.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+                out["Cookie"] = cookie
+            }
         }
-        val pageOrigin = runCatching {
-            val u = URI(_snapshot.value.currentUrl.ifBlank { url })
+        return out
+    }
+
+    private fun buildPageHeaders(pageUrl: String): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        if (lastUserAgent.isNotBlank()) out["User-Agent"] = lastUserAgent
+        val origin = runCatching {
+            val u = URI(pageUrl)
             "${u.scheme}://${u.host}"
         }.getOrNull()
-        if (!pageOrigin.isNullOrBlank()) {
-            out.putIfAbsent("Referer", _snapshot.value.currentUrl.ifBlank { "$pageOrigin/" })
-            out.putIfAbsent("Origin", pageOrigin)
+        if (!origin.isNullOrBlank()) {
+            out["Referer"] = pageUrl
+            out["Origin"] = origin
         }
+        val cookie = runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
+        if (!cookie.isNullOrBlank()) out["Cookie"] = cookie
         return out
     }
 
@@ -431,7 +700,6 @@ class WebViewExtractorController(context: Context) {
         fun normalizeInputUrl(raw: String): String {
             val trimmed = raw.trim()
             if (trimmed.isBlank()) return ""
-            // Handle share-sheet text that includes title + URL like "Check this https://youtu.be/..."
             val match = Regex("""https?://[^\s]+""", RegexOption.IGNORE_CASE).find(trimmed)
             if (match != null) return match.value
             return if (trimmed.contains('.') && !trimmed.contains(' ')) "https://$trimmed" else trimmed

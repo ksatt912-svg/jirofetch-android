@@ -148,4 +148,41 @@ class ParallelChunkDownloaderTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun `googlevideo query-range mode handles HTTP 200 1-byte probe using clen query param`() = runTest {
+        val payload = ByteArray(260 * 1024) { idx -> ((idx * 17 + 3) and 0xFF).toByte() }
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val qRange = request.requestUrl?.queryParameter("range")
+                    ?: return MockResponse().setResponseCode(400)
+                val parts = qRange.split('-')
+                val start = parts[0].toInt()
+                val end = minOf(parts[1].toInt(), payload.size - 1)
+                val slice = payload.copyOfRange(start, end + 1)
+                // Simulate GoogleVideo returning HTTP 200 OK (no Content-Range header) for &range=
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(slice))
+            }
+        }
+        server.start()
+        try {
+            val dest = tmp.newFile("gv200_out.bin").apply { delete() }
+            val result = ParallelChunkDownloader.download(
+                client = HttpClientFactory.create(8),
+                url = server.url("/videoplayback?itag=18&clen=${payload.size}&range=0-99").toString(),
+                destFile = dest,
+                workers = 4,
+                chunkSizeBytes = 64L * 1024L,
+                preferQueryRange = true
+            )
+            assertTrue(result.usedChunked)
+            assertEquals(payload.size.toLong(), dest.length())
+            assertArrayEquals(payload, dest.readBytes())
+        } finally {
+            server.shutdown()
+        }
+    }
 }

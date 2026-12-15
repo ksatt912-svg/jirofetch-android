@@ -55,6 +55,9 @@ object ParallelChunkDownloader {
     internal fun shouldPreferQueryRange(url: String): Boolean =
         url.contains("googlevideo.com", ignoreCase = true)
 
+    internal fun extractClenParam(url: String): Long =
+        Regex("""(?:^|[?&])clen=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+
     internal fun parseTotalBytesFromContentRange(contentRange: String?): Long {
         if (contentRange.isNullOrBlank()) return -1L
         val totalPart = contentRange.substringAfterLast('/', "").trim()
@@ -83,32 +86,70 @@ object ParallelChunkDownloader {
         workers: Int = 6,
         chunkSizeBytes: Long = 2L * 1024L * 1024L,
         preferQueryRange: Boolean = shouldPreferQueryRange(url),
+        knownTotalBytes: Long = -1L,
         onProgress: (DownloadProgress) -> Unit = {}
     ): DownloadResult = withContext(Dispatchers.IO) {
         val cleanUrl = if (preferQueryRange) stripRangeParams(url) else url
+        val clenFromUrl = extractClenParam(cleanUrl).takeIf { it > 0L } ?: knownTotalBytes
+        var activeHeaders = headers
+
+        var totalBytes = clenFromUrl
+        var supportsRanges = false
         val probeUrl = if (preferQueryRange) appendQueryRange(cleanUrl, 0L, 0L) else cleanUrl
-        val probeReq = Request.Builder()
+
+        fun buildProbeRequest(hdrs: Map<String, String>): Request = Request.Builder()
             .url(probeUrl)
             .apply {
-                headers.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) header(k, v) }
+                hdrs.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) header(k, v) }
                 if (!preferQueryRange) header("Range", "bytes=0-0")
             }
             .build()
 
-        var totalBytes = -1L
-        var supportsRanges = false
-        client.newCall(probeReq).execute().use { resp ->
-            if (!resp.isSuccessful && resp.code != 206) {
-                error("Probe failed with HTTP ${resp.code}")
+        var probeCode = -1
+        var probeRespContentRange: String? = null
+        var probeRespContentLength = -1L
+        var probeAcceptRanges = ""
+
+        fun runProbe(hdrs: Map<String, String>) {
+            client.newCall(buildProbeRequest(hdrs)).execute().use { resp ->
+                probeCode = resp.code
+                probeRespContentRange = resp.header("Content-Range")
+                probeRespContentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                probeAcceptRanges = resp.header("Accept-Ranges")?.trim().orEmpty()
+                // Drain 1-byte probe body cleanly
+                resp.body?.bytes()
             }
-            val acceptRanges = resp.header("Accept-Ranges")?.trim().orEmpty()
-            if (resp.code == 206 && !acceptRanges.equals("none", ignoreCase = true)) {
-                totalBytes = parseTotalBytesFromContentRange(resp.header("Content-Range"))
-                supportsRanges = totalBytes > 0L
+        }
+
+        runProbe(activeHeaders)
+        if (probeCode == 403 && activeHeaders.keys.any {
+                it.equals("Cookie", ignoreCase = true) || it.equals("Origin", ignoreCase = true)
             }
-            if (totalBytes <= 0L) {
-                totalBytes = resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L } ?: -1L
+        ) {
+            val strippedHeaders = activeHeaders.filterKeys {
+                !it.equals("Cookie", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
             }
+            runProbe(strippedHeaders)
+            if (probeCode in 200..299) {
+                activeHeaders = strippedHeaders
+            }
+        }
+
+        if (probeCode !in 200..299) {
+            error("Probe failed with HTTP $probeCode")
+        }
+
+        if (probeCode == 206 && !probeAcceptRanges.equals("none", ignoreCase = true)) {
+            val fromCr = parseTotalBytesFromContentRange(probeRespContentRange)
+            if (fromCr > 0L) totalBytes = fromCr
+            supportsRanges = totalBytes > 0L
+        } else if (preferQueryRange && probeCode == 200 && totalBytes > 0L && probeRespContentLength in 1L..2L) {
+            // GoogleVideo returns HTTP 200 (Content-Length: 1, no Content-Range) for &range=0-0
+            supportsRanges = true
+        }
+
+        if (totalBytes <= 0L && probeRespContentLength > 1L) {
+            totalBytes = probeRespContentLength
         }
 
         val partFile = File(destFile.parentFile, "${destFile.name}.part").apply {
@@ -121,7 +162,7 @@ object ParallelChunkDownloader {
             return@withContext singleStreamFallback(
                 client = client,
                 url = cleanUrl,
-                headers = headers,
+                headers = activeHeaders,
                 partFile = partFile,
                 destFile = destFile,
                 knownTotalBytes = totalBytes,
@@ -161,7 +202,7 @@ object ParallelChunkDownloader {
                                         val req = Request.Builder()
                                             .url(reqUrl)
                                             .apply {
-                                                headers.forEach { (k, v) ->
+                                                activeHeaders.forEach { (k, v) ->
                                                     if (k.isNotBlank() && v.isNotBlank()) header(k, v)
                                                 }
                                                 if (!preferQueryRange) header("Range", "bytes=$start-$end")

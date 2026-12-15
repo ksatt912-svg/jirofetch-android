@@ -162,5 +162,36 @@ class PlayerResponseParserTest {
         assertEquals(null, options[1].audioTrack)
     }
 
+    @Test
+    fun `deduplicateMedia prefers LIVE_NETWORK URL over PLAYER_METADATA for same itag`() {
+        val meta = com.jirofetch.app.engine.extractor.ExtractedMediaTrack(
+            id = "pr_18",
+            url = "https://rr1.googlevideo.com/videoplayback?itag=18&unplayed=1",
+            cleanUrl = "https://rr1.googlevideo.com/videoplayback?itag=18&unplayed=1",
+            kind = TrackKind.MUXED_VIDEO,
+            qualityLabel = "360p",
+            mimeType = "video/mp4",
+            itag = 18,
+            contentLength = 472_000_000L,
+            source = com.jirofetch.app.engine.extractor.TrackSource.PLAYER_METADATA
+        )
+        val live = com.jirofetch.app.engine.extractor.ExtractedMediaTrack(
+            id = "net_18",
+            url = "https://rr1.googlevideo.com/videoplayback?itag=18&pot=live_tok",
+            cleanUrl = "https://rr1.googlevideo.com/videoplayback?itag=18&pot=live_tok",
+            kind = TrackKind.MUXED_VIDEO,
+            qualityLabel = "360p MP4 (Live)",
+            mimeType = "video/mp4",
+            itag = 18,
+            source = com.jirofetch.app.engine.extractor.TrackSource.LIVE_NETWORK
+        )
+
+        val merged = PlayerResponseParser.deduplicateMedia(listOf(meta, live))
+        assertEquals(1, merged.size)
+        assertEquals(com.jirofetch.app.engine.extractor.TrackSource.LIVE_NETWORK, merged.first().source)
+        assertTrue(merged.first().cleanUrl.contains("pot=live_tok"))
+        assertEquals(472_000_000L, merged.first().contentLength)
+    }
+
     private fun assertFalse(condition: Boolean) = org.junit.Assert.assertFalse(condition)
 }

@@ -54,6 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -104,11 +105,77 @@ fun FetchScreen(
             (wantsSrt && snapshot.captionTracks.isNotEmpty())
         )
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Permanently mounted full-width WebView host (never recycled by LazyColumn, real HD viewport)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(if (ui.showWebView) 2f else 0f)
+                .alpha(if (ui.showWebView) 1f else 0f)
+                .background(FetchColors.Canvas)
+        ) {
+            if (ui.showWebView) {
+                Surface(color = FetchColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = {
+                            if (extractor.webView.canGoBack()) extractor.webView.goBack()
+                        }) {
+                            Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
+                        }
+                        Text(
+                            "Browser",
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { extractor.togglePlaybackInWebView() }) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Text("Play")
+                        }
+                        TextButton(onClick = { extractor.triggerCaptionsInPlayer() }) {
+                            Icon(Icons.Rounded.ClosedCaption, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Text("CC")
+                        }
+                        IconButton(onClick = { extractor.scanNow() }) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Rescan")
+                        }
+                        TextButton(onClick = onToggleWebView) {
+                            Text("Done", color = FetchColors.ElectricBlue)
+                        }
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .background(FetchColors.SurfaceInset)
+            ) {
+                AndroidView(
+                    factory = {
+                        (extractor.webView.parent as? ViewGroup)?.removeView(extractor.webView)
+                        extractor.webView
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+
+        // Main Fetch UI sits cleanly on top when Browser overlay is closed
+        Surface(
+            color = FetchColors.Canvas,
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(1f)
+        ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
         // Step 1: Link Input
         item {
             Card(
@@ -163,69 +230,13 @@ fun FetchScreen(
                         OutlinedButton(onClick = onToggleWebView) {
                             Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text(if (ui.showWebView) "Hide" else "Browser")
+                            Text("Browser")
                         }
                     }
                     if (snapshot.isLoading) {
                         LinearProgressIndicator(
                             progress = { (snapshot.loadProgress / 100f).coerceIn(0.05f, 1f) },
                             modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(4.dp))
-                        )
-                    }
-                }
-            }
-        }
-
-        // Hidden or expandable Real WebView Browser
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = FetchColors.Surface),
-                border = if (ui.showWebView) BorderStroke(1.dp, FetchColors.Hairline) else null,
-                shape = RoundedCornerShape(16.dp),
-                modifier = if (ui.showWebView) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().height(1.dp).alpha(0f)
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    if (ui.showWebView) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            IconButton(onClick = {
-                                if (extractor.webView.canGoBack()) extractor.webView.goBack()
-                            }) {
-                                Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
-                            }
-                            Text(
-                                "Browser",
-                                style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(onClick = { extractor.togglePlaybackInWebView() }) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Text("Play")
-                            }
-                            TextButton(onClick = { extractor.triggerCaptionsInPlayer() }) {
-                                Icon(Icons.Rounded.ClosedCaption, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Text("CC")
-                            }
-                            IconButton(onClick = { extractor.scanNow() }) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = "Rescan")
-                            }
-                        }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(if (ui.showWebView) 320.dp else 1.dp)
-                            .background(FetchColors.SurfaceInset)
-                    ) {
-                        AndroidView(
-                            factory = {
-                                (extractor.webView.parent as? ViewGroup)?.removeView(extractor.webView)
-                                extractor.webView
-                            },
-                            modifier = Modifier.fillMaxSize()
                         )
                     }
                 }
@@ -538,6 +549,8 @@ fun FetchScreen(
                         }
                     }
                 }
+            }
+        }
             }
         }
     }

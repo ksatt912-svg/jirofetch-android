@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.jirofetch.app.engine.extractor.EditableMp4Option
 import com.jirofetch.app.engine.extractor.ExtractedCaptionTrack
 import com.jirofetch.app.engine.extractor.PlayerResponseParser
+import com.jirofetch.app.engine.extractor.TrackSource
 import com.jirofetch.app.engine.extractor.WebViewExtractorController
 import com.jirofetch.app.engine.srt.CaptionFetcher
 import com.jirofetch.app.engine.srt.SrtCleanOptions
@@ -178,7 +179,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         if (wantsVideo) {
             if (chosenVideo != null) {
-                enqueueVideoOption(chosenVideo, snap.title)
+                prepareAndEnqueueVideoOption(chosenVideo, snap.title, switchToQueue = !wantsSrt)
             } else if (state.urlInput.substringBefore('?').endsWith(".mp4", true)) {
                 startDirectMp4Download(state.urlInput)
             }
@@ -189,8 +190,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 captionTrack = chosenCaption,
                 openLabOnSuccess = state.downloadMode == DownloadMode.SRT_ONLY
             )
-        } else if (wantsVideo && !wantsSrt && chosenVideo != null) {
-            _ui.update { it.copy(activeTab = AppTab.QUEUE) }
+        }
+    }
+
+    private fun prepareAndEnqueueVideoOption(
+        initialOption: EditableMp4Option,
+        rawTitle: String,
+        switchToQueue: Boolean
+    ) {
+        val isGoogleVideo = initialOption.videoTrack.cleanUrl.contains("googlevideo.com", ignoreCase = true)
+        val needsLiveUpgrade = isGoogleVideo && initialOption.videoTrack.source != TrackSource.LIVE_NETWORK
+        if (!needsLiveUpgrade) {
+            enqueueVideoOption(initialOption, rawTitle)
+            if (switchToQueue) _ui.update { it.copy(activeTab = AppTab.QUEUE) }
+            return
+        }
+
+        viewModelScope.launch {
+            _ui.update { it.copy(bannerMessage = "Capturing live stream URL from player…") }
+            val updatedTracks = extractor.ensureLiveMediaCaptured(4500L)
+            val updatedOptions = PlayerResponseParser.buildEditableMp4Options(updatedTracks)
+            val upgraded = updatedOptions.firstOrNull {
+                it.qualityLabel == initialOption.qualityLabel && it.videoTrack.source == TrackSource.LIVE_NETWORK
+            } ?: updatedOptions.firstOrNull {
+                it.videoTrack.source == TrackSource.LIVE_NETWORK
+            } ?: initialOption
+            enqueueVideoOption(upgraded, extractionSnapshot.value.title.ifBlank { rawTitle })
+            if (switchToQueue) _ui.update { it.copy(activeTab = AppTab.QUEUE) }
         }
     }
 
@@ -241,7 +267,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 detailLabel = option.qualityLabel,
                 workers = state.workers,
                 chunkSizeBytes = state.chunkSizeMb * 1024L * 1024L,
-                forceQueryRange = null
+                forceQueryRange = null,
+                knownTotalBytes = option.videoTrack.contentLength ?: -1L
             )
         }
         _ui.update {
@@ -258,7 +285,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 stripSoundTags = state.stripSoundTags,
                 smartMergeFragments = state.smartMergeFragments
             )
-            val result = runCatching { CaptionFetcher.fetchAndConvert(captionTrack, options) }
+            val result = runCatching {
+                val webBody = extractor.fetchCaptionViaWebView(captionTrack, 7500L)
+                val fromWeb = if (!webBody.isNullOrBlank()) {
+                    SrtConverterEngine.convert(webBody, options)
+                } else {
+                    null
+                }
+                if (fromWeb != null && fromWeb.cues.isNotEmpty()) {
+                    fromWeb
+                } else {
+                    CaptionFetcher.fetchAndConvert(captionTrack, options)
+                }
+            }
             result.onSuccess { converted ->
                 val videoTitle = extractionSnapshot.value.title.ifBlank { "subtitle" }
                 val baseTitle = "${videoTitle}_${captionTrack.languageCode}"

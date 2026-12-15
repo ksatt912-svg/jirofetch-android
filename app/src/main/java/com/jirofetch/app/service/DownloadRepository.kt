@@ -95,7 +95,8 @@ object DownloadRepository {
         detailLabel: String,
         workers: Int,
         chunkSizeBytes: Long,
-        forceQueryRange: Boolean?
+        forceQueryRange: Boolean?,
+        knownTotalBytes: Long = -1L
     ): String {
         val appCtx = context.applicationContext
         val id = UUID.randomUUID().toString()
@@ -127,7 +128,8 @@ object DownloadRepository {
                     headers = headers,
                     workers = workers,
                     chunkSizeBytes = chunkSizeBytes,
-                    preferQueryRange = preferQuery
+                    preferQueryRange = preferQuery,
+                    knownTotalBytes = knownTotalBytes
                 ) { prog ->
                     val now = System.currentTimeMillis()
                     val dt = now - lastTickMs
@@ -227,7 +229,8 @@ object DownloadRepository {
                     headers = videoTrack.headers,
                     workers = workers,
                     chunkSizeBytes = chunkSizeBytes,
-                    preferQueryRange = preferQueryV
+                    preferQueryRange = preferQueryV,
+                    knownTotalBytes = videoTrack.contentLength ?: -1L
                 ) { prog ->
                     vDone = prog.downloadedBytes
                     if (prog.totalBytes > 0L) vTotal = prog.totalBytes
@@ -260,7 +263,8 @@ object DownloadRepository {
                     headers = audioTrack.headers,
                     workers = minOf(workers, 4),
                     chunkSizeBytes = chunkSizeBytes,
-                    preferQueryRange = preferQueryA
+                    preferQueryRange = preferQueryA,
+                    knownTotalBytes = audioTrack.contentLength ?: -1L
                 ) { prog ->
                     val aDone = prog.downloadedBytes
                     if (prog.totalBytes > 0L) aTotal = prog.totalBytes
